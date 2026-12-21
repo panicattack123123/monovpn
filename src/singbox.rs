@@ -135,19 +135,46 @@ pub fn download_singbox() -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let zip_path = dir.join("sing-box-download.zip");
     let extract_dir = dir.join("_singbox_extract");
-    let target_exe = dir.join("sing-box.exe");
 
+    // Ensure temp artifacts are always removed even on early errors
+    struct TempCleanup {
+        zip: PathBuf,
+        dir: PathBuf,
+    }
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            let _ = std::fs::remove_file(&self.zip);
+        }
+    }
+    let _cleanup = TempCleanup {
+        zip: zip_path.clone(),
+        dir: extract_dir.clone(),
+    };
+
+    // Update in-place next to monovpn.exe if an existing sing-box.exe lives there and is writable;
+    // otherwise install into %LOCALAPPDATA%\monovpn\sing-box.exe.
+    let target_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("sing-box.exe")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| dir.join("sing-box.exe"));
+
+    const MAX_CORE_ZIP_BYTES: u64 = 128 * 1024 * 1024;
     let agent = crate::parser::build_http_agent(60)?;
     let resp = agent
         .get(SINGBOX_RELEASE_URL)
-        .set("User-Agent", "monovpn/0.1.0")
+        .set("User-Agent", concat!("monovpn/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("Ошибка загрузки sing-box: {}", e))?;
 
-    let mut reader = resp.into_reader();
+    let mut reader = std::io::Read::take(resp.into_reader(), MAX_CORE_ZIP_BYTES + 1);
     let mut file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    let copied = std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
     drop(file);
+    if copied > MAX_CORE_ZIP_BYTES {
+        return Err("Архив sing-box превышает лимит 128 МБ".to_string());
+    }
 
     if extract_dir.exists() {
         let _ = std::fs::remove_dir_all(&extract_dir);
@@ -173,13 +200,62 @@ pub fn download_singbox() -> Result<PathBuf, String> {
     let found = find_file_recursive(&extract_dir, "sing-box.exe")
         .ok_or_else(|| "sing-box.exe не найден в архиве".to_string())?;
 
-    if target_exe.exists() {
-        let _ = std::fs::remove_file(&target_exe);
+    // Guard against Zip-Slip path traversal
+    let extract_canon = std::fs::canonicalize(&extract_dir).map_err(|e| e.to_string())?;
+    let found_canon = std::fs::canonicalize(&found).map_err(|e| e.to_string())?;
+    if !found_canon.starts_with(&extract_canon) {
+        return Err("Небезопасный путь внутри архива sing-box".to_string());
     }
-    std::fs::copy(&found, &target_exe).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    let _ = std::fs::remove_file(&zip_path);
-    Ok(target_exe)
+
+    // Attempt atomic replacement in target_exe; fall back to data_dir if exe_dir is read-only
+    let final_target = match atomic_replace_binary(&found_canon, &target_exe) {
+        Ok(()) => target_exe,
+        Err(first_err) if target_exe != dir.join("sing-box.exe") => {
+            let fallback = dir.join("sing-box.exe");
+            atomic_replace_binary(&found_canon, &fallback)
+                .map_err(|e2| format!("{} (fallback: {})", first_err, e2))?;
+            fallback
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(final_target)
+}
+
+fn atomic_replace_binary(src: &PathBuf, dst: &PathBuf) -> Result<(), String> {
+    let parent = dst
+        .parent()
+        .ok_or_else(|| "Некорректный путь назначения sing-box.exe".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let staged = parent.join("sing-box.exe.new");
+    let backup = parent.join("sing-box.exe.bak");
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_file(&backup);
+
+    std::fs::copy(src, &staged).map_err(|e| format!("Не удалось записать sing-box.exe.new: {}", e))?;
+
+    let had_old = dst.exists();
+    if had_old {
+        if let Err(e) = std::fs::rename(dst, &backup) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(format!(
+                "sing-box.exe занят или защищён от записи (отключите VPN и повторите): {}",
+                e
+            ));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&staged, dst) {
+        if had_old {
+            let _ = std::fs::rename(&backup, dst);
+        }
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("Не удалось заменить sing-box.exe: {}", e));
+    }
+
+    if had_old {
+        let _ = std::fs::remove_file(&backup);
+    }
+    Ok(())
 }
 
 fn find_file_recursive(dir: &PathBuf, name: &str) -> Option<PathBuf> {
@@ -200,6 +276,82 @@ fn find_file_recursive(dir: &PathBuf, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn build_dns_server_json(tag: &str, spec: &str, detour: Option<&str>) -> Option<Value> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let mut obj = Map::new();
+    obj.insert("tag".into(), Value::String(tag.to_string()));
+
+    if trimmed.contains("://") {
+        let u = url::Url::parse(trimmed).ok()?;
+        let scheme = u.scheme().to_lowercase();
+        let host = u
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        if host.is_empty() {
+            return None;
+        }
+        match scheme.as_str() {
+            "udp" | "tcp" | "tls" => {
+                obj.insert("type".into(), Value::String(scheme));
+                obj.insert("server".into(), Value::String(host));
+                if let Some(p) = u.port() {
+                    obj.insert("server_port".into(), Value::Number(p.into()));
+                }
+            }
+            "https" => {
+                obj.insert("type".into(), Value::String("https".into()));
+                obj.insert("server".into(), Value::String(host));
+                if let Some(p) = u.port() {
+                    obj.insert("server_port".into(), Value::Number(p.into()));
+                }
+                let path = u.path();
+                if !path.is_empty() && path != "/" {
+                    obj.insert("path".into(), Value::String(path.to_string()));
+                }
+            }
+            _ => return None,
+        }
+    } else if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        obj.insert("type".into(), Value::String("udp".into()));
+        obj.insert("server".into(), Value::String(ip.to_string()));
+    } else if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        obj.insert("type".into(), Value::String("udp".into()));
+        obj.insert("server".into(), Value::String(sock.ip().to_string()));
+        obj.insert("server_port".into(), Value::Number(sock.port().into()));
+    } else if let Ok(u) = url::Url::parse(&format!("udp://{}", trimmed)) {
+        let host = u
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        if host.is_empty() {
+            return None;
+        }
+        obj.insert("type".into(), Value::String("udp".into()));
+        obj.insert("server".into(), Value::String(host));
+        if let Some(p) = u.port() {
+            obj.insert("server_port".into(), Value::Number(p.into()));
+        }
+    } else {
+        return None;
+    }
+
+    if let Some(d) = detour {
+        obj.insert("detour".into(), Value::String(d.to_string()));
+    }
+    Some(Value::Object(obj))
+}
+
+pub fn is_valid_dns_spec(spec: &str) -> bool {
+    build_dns_server_json("test", spec, None).is_some()
 }
 
 pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
@@ -282,11 +434,19 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
     }
 
     // Route rules
+    let mut bypass_procs = vec!["sing-box.exe".to_string(), "monovpn.exe".to_string()];
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(fname) = cur.file_name().and_then(|s| s.to_str()) {
+            if !bypass_procs.iter().any(|p| p.eq_ignore_ascii_case(fname)) {
+                bypass_procs.push(fname.to_string());
+            }
+        }
+    }
     let mut route_rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
         json!({ "ip_is_private": true, "outbound": "direct" }),
-        json!({ "process_name": ["sing-box.exe", "monovpn.exe"], "outbound": "direct" }),
+        json!({ "process_name": bypass_procs, "outbound": "direct" }),
     ];
 
     for rule in &settings.custom_rules {
@@ -342,6 +502,24 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
         _ => "proxy",
     };
 
+    let dns_remote_obj = build_dns_server_json("dns-remote", &settings.remote_dns, Some("proxy"))
+        .unwrap_or_else(|| {
+            json!({
+                "tag": "dns-remote",
+                "type": "udp",
+                "server": "1.1.1.1",
+                "detour": "proxy"
+            })
+        });
+    let dns_direct_obj = build_dns_server_json("dns-direct", &settings.direct_dns, None)
+        .unwrap_or_else(|| {
+            json!({
+                "tag": "dns-direct",
+                "type": "udp",
+                "server": "77.88.8.8"
+            })
+        });
+
     json!({
         "log": {
             "level": "info",
@@ -349,17 +527,8 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
         },
         "dns": {
             "servers": [
-                {
-                    "tag": "dns-remote",
-                    "type": "udp",
-                    "server": settings.remote_dns,
-                    "detour": "proxy"
-                },
-                {
-                    "tag": "dns-direct",
-                    "type": "udp",
-                    "server": settings.direct_dns
-                }
+                dns_remote_obj,
+                dns_direct_obj
             ],
             "rules": dns_rules,
             "final": dns_final
@@ -442,6 +611,7 @@ pub enum ControllerCmd {
     TestPingAll,
     TestProxyDelay,
     DownloadCore,
+    CheckConfig,
     Shutdown,
 }
 
@@ -451,9 +621,11 @@ pub struct VpnController {
     pub stop: Arc<AtomicBool>,
     pub cmd_tx: Sender<ControllerCmd>,
     pub ui_notify: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+    pub ui_toast: Mutex<Option<String>>,
     pub busy_sub_refresh: Arc<AtomicBool>,
     pub busy_ping: Arc<AtomicBool>,
     pub busy_core_download: Arc<AtomicBool>,
+    pub busy_config_check: Arc<AtomicBool>,
     pub core_version_dirty: Arc<AtomicBool>,
     pub delay_test_gen: Arc<AtomicU64>,
     pub proxy_was_set: Arc<AtomicBool>,
@@ -469,9 +641,11 @@ impl VpnController {
             stop: Arc::new(AtomicBool::new(false)),
             cmd_tx,
             ui_notify: Mutex::new(None),
+            ui_toast: Mutex::new(None),
             busy_sub_refresh: Arc::new(AtomicBool::new(false)),
             busy_ping: Arc::new(AtomicBool::new(false)),
             busy_core_download: Arc::new(AtomicBool::new(false)),
+            busy_config_check: Arc::new(AtomicBool::new(false)),
             core_version_dirty: Arc::new(AtomicBool::new(false)),
             delay_test_gen: Arc::new(AtomicU64::new(0)),
             proxy_was_set: Arc::new(AtomicBool::new(false)),
@@ -481,6 +655,17 @@ impl VpnController {
         let c = ctrl.clone();
         std::thread::spawn(move || worker_loop(c, cmd_rx));
         ctrl
+    }
+
+    pub fn post_toast(&self, msg: impl Into<String>) {
+        if let Ok(mut g) = self.ui_toast.lock() {
+            *g = Some(msg.into());
+        }
+        self.notify_ui();
+    }
+
+    pub fn take_toast(&self) -> Option<String> {
+        self.ui_toast.lock().ok().and_then(|mut g| g.take())
     }
 
     pub fn set_repaint_callback(&self, cb: Box<dyn Fn(bool) + Send + Sync>) {
@@ -533,6 +718,14 @@ fn push_log(telemetry: &Arc<Mutex<TelemetrySnapshot>>, line: String) {
     }
 }
 
+const MAX_TRACKED_DOMAINS: usize = 2000;
+const PRUNE_TRACKED_DOMAINS: usize = 1500;
+const MAX_TRACKED_APPS: usize = 500;
+const PRUNE_TRACKED_APPS: usize = 400;
+const MAX_SNAPSHOT_DOMAINS: usize = 300;
+const MAX_SNAPSHOT_APPS: usize = 200;
+const MAX_SNAPSHOT_CONNS: usize = 300;
+
 #[derive(Default)]
 struct TrafficAccumulator {
     last_conn_totals: HashMap<String, (u64, u64, String, String, String)>, // id -> (up, down, proc, host, outbound)
@@ -542,7 +735,7 @@ struct TrafficAccumulator {
     direct_total: u64,
     prev_up_total: u64,
     prev_down_total: u64,
-    has_prev_totals: bool,
+    last_poll_at: Option<Instant>,
 }
 
 impl TrafficAccumulator {
@@ -554,7 +747,38 @@ impl TrafficAccumulator {
         self.direct_total = 0;
         self.prev_up_total = 0;
         self.prev_down_total = 0;
-        self.has_prev_totals = false;
+        self.last_poll_at = None;
+    }
+
+    fn prune_if_needed(&mut self) {
+        if self.domain_totals.len() > MAX_TRACKED_DOMAINS {
+            let mut entries: Vec<(String, u64)> = self
+                .domain_totals
+                .iter()
+                .map(|(k, (p, d, _))| (k.clone(), p.saturating_add(*d)))
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            let keep: HashSet<String> = entries
+                .into_iter()
+                .take(PRUNE_TRACKED_DOMAINS)
+                .map(|(k, _)| k)
+                .collect();
+            self.domain_totals.retain(|k, _| keep.contains(k));
+        }
+        if self.app_totals.len() > MAX_TRACKED_APPS {
+            let mut entries: Vec<(String, u64)> = self
+                .app_totals
+                .iter()
+                .map(|(k, (p, d))| (k.clone(), p.saturating_add(*d)))
+                .collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            let keep: HashSet<String> = entries
+                .into_iter()
+                .take(PRUNE_TRACKED_APPS)
+                .map(|(k, _)| k)
+                .collect();
+            self.app_totals.retain(|k, _| keep.contains(k));
+        }
     }
 }
 
@@ -703,7 +927,7 @@ fn start_core(
         return;
     }
 
-    kill_stale_singbox();
+    kill_stale_singbox(Some(exe.as_path()), &runtime_path);
     for _ in 0..3 {
         if ctrl.stop.load(Ordering::Relaxed) {
             return;
@@ -876,17 +1100,18 @@ fn poll_clash_api(
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let (up_bps, down_bps) = if acc.has_prev_totals {
-        (
-            total_up.saturating_sub(acc.prev_up_total),
-            total_down.saturating_sub(acc.prev_down_total),
-        )
+    let now = Instant::now();
+    let (up_bps, down_bps) = if let Some(prev_at) = acc.last_poll_at {
+        let dt = now.saturating_duration_since(prev_at).as_secs_f64().max(0.25);
+        let d_up = total_up.saturating_sub(acc.prev_up_total) as f64 / dt;
+        let d_down = total_down.saturating_sub(acc.prev_down_total) as f64 / dt;
+        (d_up.round() as u64, d_down.round() as u64)
     } else {
         (0, 0)
     };
     acc.prev_up_total = total_up;
     acc.prev_down_total = total_down;
-    acc.has_prev_totals = true;
+    acc.last_poll_at = Some(now);
 
     let mut active_list = Vec::new();
     let mut active_app_counts: HashMap<String, usize> = HashMap::new();
@@ -1011,8 +1236,9 @@ fn poll_clash_api(
         }
     }
 
-    // Prune closed connections from tracking map
+    // Prune closed connections and cap long-running session maps to avoid unbounded memory growth
     acc.last_conn_totals.retain(|id, _| seen_ids.contains(id));
+    acc.prune_if_needed();
 
     let mut app_stats: Vec<AppTrafficStat> = acc
         .app_totals
@@ -1025,6 +1251,7 @@ fn poll_clash_api(
         })
         .collect();
     app_stats.sort_by(|a, b| b.total().cmp(&a.total()));
+    app_stats.truncate(MAX_SNAPSHOT_APPS);
 
     let mut domain_stats: Vec<DomainTrafficStat> = acc
         .domain_totals
@@ -1037,8 +1264,10 @@ fn poll_clash_api(
         })
         .collect();
     domain_stats.sort_by(|a, b| b.total().cmp(&a.total()));
+    domain_stats.truncate(MAX_SNAPSHOT_DOMAINS);
 
     active_list.sort_by(|a, b| (b.download + b.upload).cmp(&(a.download + a.upload)));
+    active_list.truncate(MAX_SNAPSHOT_CONNS);
 
     if let Ok(mut t) = ctrl.telemetry.lock() {
         t.down_bps = down_bps;
@@ -1089,6 +1318,9 @@ fn refresh_subscriptions(ctrl: &Arc<VpnController>, target_sub_id: Option<String
 
         let mut loaded_any = false;
         for (sub_id, url, send_hwid) in subs {
+            if c.stop.load(Ordering::Relaxed) {
+                break;
+            }
             let res = fetch_subscription(&url, send_hwid, &device, Some(sub_id.clone()));
             if let Ok(mut cfg) = c.config.lock() {
                 // Ignore refresh results if the user deleted this subscription while fetch was in flight
@@ -1116,19 +1348,35 @@ fn refresh_subscriptions(ctrl: &Arc<VpnController>, target_sub_id: Option<String
 
                         if !fetched.nodes.is_empty() {
                             loaded_any = true;
-                            // Preserve favorite/ping state by matching name+server+port
-                            let prev_meta: HashMap<(String, String, u16), (bool, Option<u32>)> = cfg
+                            // Preserve favorite/ping state by matching raw_uri first, then (name, server, port)
+                            let prev_by_uri: HashMap<String, (bool, Option<u32>, bool)> = cfg
                                 .servers
                                 .iter()
-                                .filter(|s| s.subscription_id.as_deref() == Some(&sub_id))
-                                .map(|s| {
-                                    (
-                                        (s.name.clone(), s.server.clone(), s.port),
-                                        (s.favorite, s.ping_ms),
-                                    )
+                                .filter(|s| {
+                                    s.subscription_id.as_deref() == Some(&sub_id)
+                                        && !s.raw_uri.is_empty()
                                 })
+                                .map(|s| (s.raw_uri.clone(), (s.favorite, s.ping_ms, s.ping_failed)))
                                 .collect();
+                            let prev_meta: HashMap<(String, String, u16), (bool, Option<u32>, bool)> =
+                                cfg.servers
+                                    .iter()
+                                    .filter(|s| s.subscription_id.as_deref() == Some(&sub_id))
+                                    .map(|s| {
+                                        (
+                                            (s.name.clone(), s.server.clone(), s.port),
+                                            (s.favorite, s.ping_ms, s.ping_failed),
+                                        )
+                                    })
+                                    .collect();
 
+                            let old_selected_uri = cfg
+                                .selected_server()
+                                .filter(|s| {
+                                    s.subscription_id.as_deref() == Some(&sub_id)
+                                        && !s.raw_uri.is_empty()
+                                })
+                                .map(|s| s.raw_uri.clone());
                             let old_selected_key = cfg
                                 .selected_server()
                                 .filter(|s| s.subscription_id.as_deref() == Some(&sub_id))
@@ -1137,14 +1385,28 @@ fn refresh_subscriptions(ctrl: &Arc<VpnController>, target_sub_id: Option<String
                             cfg.servers
                                 .retain(|s| s.subscription_id.as_deref() != Some(&sub_id));
 
+                            let mut seen_uris = HashSet::new();
                             let mut new_selected_id = None;
                             for mut node in fetched.nodes {
-                                let key = (node.name.clone(), node.server.clone(), node.port);
-                                if let Some((fav, ping)) = prev_meta.get(&key) {
-                                    node.favorite = *fav;
-                                    node.ping_ms = *ping;
+                                if !node.raw_uri.is_empty() && !seen_uris.insert(node.raw_uri.clone())
+                                {
+                                    continue;
                                 }
-                                if old_selected_key.as_ref() == Some(&key) {
+                                let key = (node.name.clone(), node.server.clone(), node.port);
+                                if let Some(&(fav, ping, failed)) = (!node.raw_uri.is_empty())
+                                    .then(|| prev_by_uri.get(&node.raw_uri))
+                                    .flatten()
+                                    .or_else(|| prev_meta.get(&key))
+                                {
+                                    node.favorite = fav;
+                                    node.ping_ms = ping;
+                                    node.ping_failed = failed;
+                                }
+                                if old_selected_uri.as_deref() == Some(node.raw_uri.as_str())
+                                    && !node.raw_uri.is_empty()
+                                    || (new_selected_id.is_none()
+                                        && old_selected_key.as_ref() == Some(&key))
+                                {
                                     new_selected_id = Some(node.id.clone());
                                 }
                                 cfg.servers.push(node);
@@ -1171,7 +1433,7 @@ fn refresh_subscriptions(ctrl: &Arc<VpnController>, target_sub_id: Option<String
 
         c.busy_sub_refresh.store(false, Ordering::SeqCst);
         c.notify_ui();
-        if loaded_any {
+        if loaded_any && !c.stop.load(Ordering::Relaxed) {
             run_ping_tests(&c, None);
         }
     });
@@ -1307,6 +1569,9 @@ fn run_ping_tests(ctrl: &Arc<VpnController>, target_id: Option<String>) {
             .unwrap_or_default();
 
         for chunk in targets.chunks(16) {
+            if c.stop.load(Ordering::Relaxed) {
+                break;
+            }
             let mut handles = Vec::new();
             for (id, host, port, proto) in chunk.iter().cloned() {
                 let c_inner = c.clone();
@@ -1347,7 +1612,25 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
     let mut consecutive_restarts: u32 = 0;
 
     while !ctrl.stop.load(Ordering::Relaxed) {
-        while let Some(cmd) = deferred_cmds.pop_front().or_else(|| cmd_rx.try_recv().ok()) {
+        // Drain channel into deferred_cmds first so redundant Connect/Reconnect bursts coalesce
+        while let Ok(c) = cmd_rx.try_recv() {
+            deferred_cmds.push_back(c);
+        }
+        while let Some(cmd) = deferred_cmds.pop_front() {
+            // Coalesce consecutive Connect/Reconnect commands if a newer lifecycle command is queued
+            if matches!(cmd, ControllerCmd::Connect | ControllerCmd::Reconnect)
+                && deferred_cmds.iter().any(|next| {
+                    matches!(
+                        next,
+                        ControllerCmd::Connect
+                            | ControllerCmd::Reconnect
+                            | ControllerCmd::Disconnect
+                            | ControllerCmd::Shutdown
+                    )
+                })
+            {
+                continue;
+            }
             match cmd {
                 ControllerCmd::Connect => {
                     consecutive_restarts = 0;
@@ -1402,7 +1685,11 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
                     }
                 }
                 ControllerCmd::DownloadCore => {
-                    if ctrl
+                    if running.is_some() {
+                        let msg = "Отключите VPN перед обновлением ядра sing-box".to_string();
+                        push_log(&ctrl.telemetry, format!("[monovpn] {}", msg));
+                        ctrl.post_toast(msg);
+                    } else if ctrl
                         .busy_core_download
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
@@ -1417,13 +1704,39 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
                                     );
                                     c2.core_version_dirty.store(true, Ordering::SeqCst);
                                 }
-                                Err(e) => push_log(
-                                    &c2.telemetry,
-                                    format!("[monovpn] Ошибка загрузки ядра: {}", e),
-                                ),
+                                Err(e) => {
+                                    push_log(
+                                        &c2.telemetry,
+                                        format!("[monovpn] Ошибка загрузки ядра: {}", e),
+                                    );
+                                    c2.post_toast(format!("Ошибка загрузки ядра: {}", e));
+                                }
                             }
                             c2.busy_core_download.store(false, Ordering::SeqCst);
                             c2.notify_ui();
+                        });
+                    }
+                }
+                ControllerCmd::CheckConfig => {
+                    if ctrl
+                        .busy_config_check
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        let cfg_snap = ctrl.config.lock().ok().map(|c| c.clone());
+                        let c2 = ctrl.clone();
+                        std::thread::spawn(move || {
+                            let msg = match cfg_snap.and_then(|c| {
+                                c.selected_server()
+                                    .cloned()
+                                    .map(|s| check_singbox_config(&c, &s))
+                            }) {
+                                Some(Ok(())) => "Конфиг sing-box корректен".to_string(),
+                                Some(Err(e)) => format!("Ошибка конфига: {}", e),
+                                None => "Сначала выберите сервер".to_string(),
+                            };
+                            c2.busy_config_check.store(false, Ordering::SeqCst);
+                            c2.post_toast(msg);
                         });
                     }
                 }
@@ -1696,5 +2009,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_dns_specs_and_all_protocols_pass_singbox_check() {
+        let exe = find_singbox_exe().expect("sing-box.exe must exist for schema test");
+        assert!(is_valid_dns_spec("1.1.1.1"));
+        assert!(is_valid_dns_spec("1.1.1.1:53"));
+        assert!(is_valid_dns_spec("https://1.1.1.1/dns-query"));
+        assert!(is_valid_dns_spec("tls://8.8.8.8"));
+        assert!(!is_valid_dns_spec(""));
+        assert!(!is_valid_dns_spec("1.1.1.1 bad"));
+        assert!(!is_valid_dns_spec("ftp://1.1.1.1"));
+
+        let uris = [
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&flow=xtls-rprx-vision-udp443#Vless",
+            "trojan://user:pass@1.2.3.4:443?sni=example.com#Trojan",
+            "ss://YWVzLTI1Ni1nY206bXlwYXNz@1.2.3.4:8388#SS",
+            "hy2://alice:secret@1.2.3.4:443?sni=example.com#HY2",
+            "tuic://11111111-2222-3333-4444-555555555555:pw@1.2.3.4:443?congestion_control=#TUIC",
+        ];
+
+        let mut cfg = AppConfig::default();
+        cfg.settings.mode = VpnMode::SystemProxy;
+        cfg.settings.remote_dns = "https://1.1.1.1/dns-query".to_string();
+        cfg.settings.direct_dns = "77.88.8.8:53".to_string();
+
+        let tmp_dir = std::env::temp_dir();
+        for (idx, uri) in uris.iter().enumerate() {
+            let srv = parse_uri(uri, None).unwrap();
+            let sb = build_singbox_config(&cfg, &srv);
+            let path = tmp_dir.join(format!("monovpn_proto_test_{}.json", idx));
+            std::fs::write(&path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
+            let out = Command::new(&exe)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                out.status.success(),
+                "sing-box check failed for {}: stdout={} stderr={}",
+                uri,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_traffic_accumulator_prunes_unbounded_maps() {
+        let mut acc = TrafficAccumulator::default();
+        for i in 0..(MAX_TRACKED_DOMAINS + 200) {
+            acc.domain_totals
+                .insert(format!("d{}.example.com", i), (i as u64, 0, "proxy".into()));
+        }
+        for i in 0..(MAX_TRACKED_APPS + 50) {
+            acc.app_totals.insert(format!("app{}.exe", i), (i as u64, 0));
+        }
+        acc.prune_if_needed();
+        assert_eq!(acc.domain_totals.len(), PRUNE_TRACKED_DOMAINS);
+        assert_eq!(acc.app_totals.len(), PRUNE_TRACKED_APPS);
     }
 }

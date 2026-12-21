@@ -34,29 +34,26 @@ pub fn decode_base64_flexible(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Ошибка декодирования Base64: {}", e))
 }
 
-fn percent_decode(s: &str) -> String {
-    url::form_urlencoded::parse(s.as_bytes())
-        .map(|(k, v)| {
-            if v.is_empty() {
-                k.into_owned()
-            } else {
-                format!("{}={}", k, v)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 fn decode_fragment(raw: Option<&str>, fallback: &str) -> String {
     match raw {
         Some(f) if !f.is_empty() => {
-            let replaced = f.replace('+', "%2B");
-            url::Url::parse(&format!("http://x/#{}", replaced))
-                .ok()
-                .and_then(|u| u.fragment().map(|x| percent_decode_raw(x)))
-                .unwrap_or_else(|| percent_decode_raw(f))
+            let decoded = percent_decode_raw(f);
+            let trimmed = decoded.trim();
+            if trimmed.is_empty() {
+                fallback.to_string()
+            } else {
+                trimmed.to_string()
+            }
         }
         _ => fallback.to_string(),
+    }
+}
+
+fn extract_userinfo(u: &Url) -> String {
+    let user = percent_decode_raw(u.username());
+    match u.password() {
+        Some(pw) => format!("{}:{}", user, percent_decode_raw(pw)),
+        None => user,
     }
 }
 
@@ -157,12 +154,12 @@ fn build_tls_object(params: &HashMap<String, String>, host: &str, default_tls: b
         return (Some(Value::Object(tls)), "REALITY".to_string());
     }
 
-    if params.contains_key("fp") {
+    if let Some(fp_val) = params.get("fp").filter(|s| !s.is_empty()) {
         tls.insert(
             "utls".into(),
             json!({
                 "enabled": true,
-                "fingerprint": fp
+                "fingerprint": fp_val
             }),
         );
     }
@@ -305,7 +302,13 @@ fn parse_vless(uri: &str, subscription_id: Option<String>) -> Result<ServerNode,
     out.insert("uuid".into(), Value::String(uuid));
 
     if let Some(flow) = params.get("flow").filter(|s| !s.is_empty()) {
-        out.insert("flow".into(), Value::String(flow.clone()));
+        let lower_flow = flow.to_lowercase();
+        if lower_flow == "xtls-rprx-vision-udp443" {
+            // sing-box 1.14 supports only "xtls-rprx-vision", rejecting the Xray "-udp443" suffix
+            out.insert("flow".into(), Value::String("xtls-rprx-vision".into()));
+        } else if lower_flow != "none" {
+            out.insert("flow".into(), Value::String(flow.clone()));
+        }
     }
     if let Some(pe) = params.get("packetencoding").filter(|s| !s.is_empty()) {
         out.insert("packet_encoding".into(), Value::String(pe.clone()));
@@ -341,9 +344,13 @@ fn parse_vless(uri: &str, subscription_id: Option<String>) -> Result<ServerNode,
 }
 
 fn parse_vmess(uri: &str, subscription_id: Option<String>) -> Result<ServerNode, String> {
-    let b64 = strip_scheme_ci(uri, "vmess://")
+    let rest = strip_scheme_ci(uri, "vmess://")
         .ok_or_else(|| "Неверный VMess URI".to_string())?
         .trim();
+    let (b64, frag_opt) = match rest.split_once('#') {
+        Some((b, f)) => (b.trim(), Some(f)),
+        None => (rest, None),
+    };
     let bytes = decode_base64_flexible(b64)?;
     let v: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Неверный JSON внутри VMess: {}", e))?;
@@ -353,8 +360,17 @@ fn parse_vmess(uri: &str, subscription_id: Option<String>) -> Result<ServerNode,
         return Err("Отсутствует адрес сервера (add) в VMess".to_string());
     }
     let port: u16 = match v.get("port") {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(443) as u16,
-        Some(Value::String(s)) => s.parse().unwrap_or(443),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Некорректный порт в VMess".to_string())?,
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Некорректный порт в VMess".to_string())?,
         _ => 443,
     };
     let uuid = v
@@ -368,7 +384,7 @@ fn parse_vmess(uri: &str, subscription_id: Option<String>) -> Result<ServerNode,
 
     let aid: u64 = match v.get("aid") {
         Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
         _ => 0,
     };
     let scy = v
@@ -380,9 +396,10 @@ fn parse_vmess(uri: &str, subscription_id: Option<String>) -> Result<ServerNode,
     let ps = v
         .get("ps")
         .and_then(|x| x.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("{}:{}", host, port));
+        .unwrap_or_else(|| decode_fragment(frag_opt, &format!("{}:{}", host, port)));
 
     let mut params = HashMap::new();
     if let Some(net) = v.get("net").and_then(|x| x.as_str()) {
@@ -404,6 +421,9 @@ fn parse_vmess(uri: &str, subscription_id: Option<String>) -> Result<ServerNode,
     }
     if let Some(fp) = v.get("fp").and_then(|x| x.as_str()) {
         params.insert("fp".to_string(), fp.to_string());
+    }
+    if let Some(alpn) = v.get("alpn").and_then(|x| x.as_str()) {
+        params.insert("alpn".to_string(), alpn.to_string());
     }
 
     let mut out = Map::new();
@@ -449,7 +469,7 @@ fn parse_trojan(uri: &str, subscription_id: Option<String>) -> Result<ServerNode
             .ok_or_else(|| "Отсутствует хост в Trojan URI".to_string())?,
     );
     let port = u.port().unwrap_or(443);
-    let password = percent_decode_raw(u.username());
+    let password = extract_userinfo(&u);
     if password.is_empty() {
         return Err("Отсутствует пароль в Trojan URI".to_string());
     }
@@ -503,12 +523,20 @@ fn parse_ss(uri: &str, subscription_id: Option<String>) -> Result<ServerNode, St
         let decoded = if userinfo_raw.contains(':') {
             percent_decode_raw(userinfo_raw)
         } else {
-            let bytes = decode_base64_flexible(userinfo_raw)?;
-            String::from_utf8_lossy(&bytes).to_string()
+            let pct = percent_decode_raw(userinfo_raw);
+            if pct.contains(':') {
+                pct
+            } else {
+                let bytes = decode_base64_flexible(userinfo_raw)?;
+                String::from_utf8_lossy(&bytes).to_string()
+            }
         };
         let (m, p) = decoded
             .split_once(':')
             .ok_or_else(|| "Неверный формат userinfo в SS".to_string())?;
+        if m.trim().is_empty() {
+            return Err("Отсутствует метод шифрования в SS".to_string());
+        }
         let parsed = Url::parse(&format!("http://{}", hostport))
             .map_err(|e| format!("Неверный хост:порт в SS: {}", e))?;
         let h = clean_host(
@@ -517,7 +545,10 @@ fn parse_ss(uri: &str, subscription_id: Option<String>) -> Result<ServerNode, St
                 .ok_or_else(|| "Отсутствует хост в SS".to_string())?,
         );
         let pt = parsed.port().unwrap_or(8388);
-        (m.to_string(), p.to_string(), h, pt)
+        if pt == 0 {
+            return Err("Некорректный порт в SS".to_string());
+        }
+        (m.trim().to_string(), p.to_string(), h, pt)
     } else {
         let bytes = decode_base64_flexible(main_no_query)?;
         let full = String::from_utf8_lossy(&bytes).to_string();
@@ -527,6 +558,9 @@ fn parse_ss(uri: &str, subscription_id: Option<String>) -> Result<ServerNode, St
         let (m, p) = cred
             .split_once(':')
             .ok_or_else(|| "Неверный метод:пароль в SS".to_string())?;
+        if m.trim().is_empty() {
+            return Err("Отсутствует метод шифрования в SS".to_string());
+        }
         let parsed = Url::parse(&format!("http://{}", hostport))
             .map_err(|e| format!("Неверный хост:порт в SS: {}", e))?;
         let h = clean_host(
@@ -535,7 +569,10 @@ fn parse_ss(uri: &str, subscription_id: Option<String>) -> Result<ServerNode, St
                 .ok_or_else(|| "Отсутствует хост в SS".to_string())?,
         );
         let pt = parsed.port().unwrap_or(8388);
-        (m.to_string(), p.to_string(), h, pt)
+        if pt == 0 {
+            return Err("Некорректный порт в SS".to_string());
+        }
+        (m.trim().to_string(), p.to_string(), h, pt)
     };
 
     let name = decode_fragment(frag_part, &format!("{}:{}", host, port));
@@ -577,7 +614,7 @@ fn parse_hy2(uri: &str, subscription_id: Option<String>) -> Result<ServerNode, S
             .ok_or_else(|| "Отсутствует хост в Hysteria2 URI".to_string())?,
     );
     let port = u.port().unwrap_or(443);
-    let password = percent_decode_raw(u.username());
+    let password = extract_userinfo(&u);
     let params = query_map(&u);
     let name = decode_fragment(u.fragment(), &format!("{}:{}", host, port));
 
@@ -637,6 +674,7 @@ fn parse_tuic(uri: &str, subscription_id: Option<String>) -> Result<ServerNode, 
 
     let cc = params
         .get("congestion_control")
+        .filter(|s| !s.is_empty())
         .cloned()
         .unwrap_or_else(|| "bbr".to_string());
 
@@ -713,7 +751,7 @@ pub fn parse_subscription_body(
                     let typ = ob.get("type").and_then(|t| t.as_str()).unwrap_or("");
                     if matches!(
                         typ,
-                        "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria2" | "tuic" | "wireguard"
+                        "vless" | "vmess" | "trojan" | "shadowsocks" | "hysteria2" | "tuic"
                     ) {
                         let tag = ob
                             .get("tag")
@@ -809,7 +847,29 @@ fn parse_profile_title(raw: &str) -> String {
             return String::from_utf8_lossy(&bytes).trim().to_string();
         }
     }
-    percent_decode(t)
+    percent_decode_raw(t).trim().to_string()
+}
+
+fn parse_u64_flexible(val: &str) -> Option<u64> {
+    let s = val.trim();
+    if let Ok(v) = s.parse::<u64>() {
+        return Some(v);
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u64::MAX as f64)
+        .map(|v| v as u64)
+}
+
+fn parse_i64_flexible(val: &str) -> Option<i64> {
+    let s = val.trim();
+    if let Ok(v) = s.parse::<i64>() {
+        return Some(v);
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= i64::MAX as f64)
+        .map(|v| v as i64)
 }
 
 fn parse_userinfo(raw: &str) -> (Option<u64>, Option<u64>, Option<u64>, Option<i64>) {
@@ -822,10 +882,10 @@ fn parse_userinfo(raw: &str) -> (Option<u64>, Option<u64>, Option<u64>, Option<i
             let key = k.trim().to_lowercase();
             let val = v.trim();
             match key.as_str() {
-                "upload" => upload = val.parse::<u64>().ok(),
-                "download" => download = val.parse::<u64>().ok(),
-                "total" => total = val.parse::<u64>().ok(),
-                "expire" => expire = val.parse::<i64>().ok().filter(|&ts| ts > 0),
+                "upload" => upload = parse_u64_flexible(val),
+                "download" => download = parse_u64_flexible(val),
+                "total" => total = parse_u64_flexible(val),
+                "expire" => expire = parse_i64_flexible(val).filter(|&ts| ts > 0),
                 _ => {}
             }
         }
@@ -853,7 +913,7 @@ pub fn fetch_subscription(
 
     let mut req = agent
         .get(url.trim())
-        .set("User-Agent", "monovpn/0.1.0");
+        .set("User-Agent", concat!("monovpn/", env!("CARGO_PKG_VERSION")));
 
     if send_hwid {
         req = req
@@ -882,7 +942,8 @@ pub fn fetch_subscription(
     let update_interval_hours = resp
         .header("profile-update-interval")
         .or_else(|| resp.header("Profile-Update-Interval"))
-        .and_then(|v| v.trim().parse::<u32>().ok());
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&h| h > 0);
 
     let hwid_not_supported = resp
         .header("x-hwid-not-supported")
@@ -890,9 +951,15 @@ pub fn fetch_subscription(
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let body = resp
-        .into_string()
+    // Cap subscription body to 4 MiB to protect against OOM on malicious/huge responses
+    const MAX_SUB_BODY_BYTES: u64 = 4 * 1024 * 1024;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(resp.into_reader(), MAX_SUB_BODY_BYTES + 1), &mut buf)
         .map_err(|e| format!("Ошибка чтения ответа: {}", e))?;
+    if buf.len() as u64 > MAX_SUB_BODY_BYTES {
+        return Err("Ответ подписки слишком большой (> 4 МБ)".to_string());
+    }
+    let body = String::from_utf8_lossy(&buf).into_owned();
 
     let (nodes, mut hwid_warning) = parse_subscription_body(&body, subscription_id);
     if hwid_warning.is_none() && hwid_not_supported && nodes.is_empty() {
@@ -1028,6 +1095,62 @@ mod tests {
         let bom_body = format!("\u{FEFF}{}", vless_v6);
         let (nodes, _) = parse_subscription_body(&bom_body, None);
         assert_eq!(nodes.len(), 1);
+
+        // VLESS flow udp443 normalized to sing-box 1.14 compatible xtls-rprx-vision; empty fp ignored
+        let vless_udp = "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&flow=xtls-rprx-vision-udp443&fp=#%20";
+        let n_udp = parse_uri(vless_udp, None).unwrap();
+        assert_eq!(n_udp.outbound_json["flow"], "xtls-rprx-vision");
+        assert!(n_udp.outbound_json["tls"].get("utls").is_none());
+        assert_eq!(n_udp.name, "1.2.3.4:443");
+
+        // HY2 & Trojan user:pass auth preserved
+        let hy2_up = "hy2://alice:s3cr3t@hy.example.com:443?sni=hy.example.com#HY2UserPass";
+        let n_hy_up = parse_uri(hy2_up, None).unwrap();
+        assert_eq!(n_hy_up.outbound_json["password"], "alice:s3cr3t");
+
+        let tr_up = "trojan://u:p%3Ax@tr.example.com:443#TrUserPass";
+        let n_tr_up = parse_uri(tr_up, None).unwrap();
+        assert_eq!(n_tr_up.outbound_json["password"], "u:p:x");
+
+        // SS percent-encoded method:password & empty method rejected
+        let ss_pct = "ss://aes-256-gcm%3Amy%20pass@10.0.0.1:8388#SSPct";
+        let n_ss_pct = parse_uri(ss_pct, None).unwrap();
+        assert_eq!(n_ss_pct.outbound_json["method"], "aes-256-gcm");
+        assert_eq!(n_ss_pct.outbound_json["password"], "my pass");
+        assert!(parse_uri("ss://:onlypass@10.0.0.1:8388", None).is_err());
+
+        // VMess out-of-range port rejected & trailing fragment used as fallback
+        let bad_vm = format!(
+            "vmess://{}",
+            STANDARD.encode(r#"{"add":"1.2.3.4","port":70000,"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#)
+        );
+        assert!(parse_uri(&bad_vm, None).is_err());
+        let frag_vm = format!(
+            "vmess://{}#My%20VMess",
+            STANDARD_NO_PAD.encode(r#"{"add":"1.2.3.4","port":"443","id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}"#)
+        );
+        let n_fvm = parse_uri(&frag_vm, None).unwrap();
+        assert_eq!(n_fvm.name, "My VMess");
+
+        // TUIC empty congestion_control defaults to bbr
+        let tuic_empty_cc = "tuic://11111111-2222-3333-4444-555555555555:pw@1.2.3.4:443?congestion_control=#Tuic";
+        let n_tuic = parse_uri(tuic_empty_cc, None).unwrap();
+        assert_eq!(n_tuic.outbound_json["congestion_control"], "bbr");
+
+        // Profile-Title preserves '+', '=', '&'
+        assert_eq!(parse_profile_title("VPN+Pro%20A&B=1"), "VPN+Pro A&B=1");
+
+        // Subscription-Userinfo supports float/scientific numbers & ignores negatives
+        let (up, down, total, exp) = parse_userinfo("upload=-5; download=1.5e6; total=100.0; expire=1801577169.0");
+        assert_eq!(up, None);
+        assert_eq!(down, Some(1_500_000));
+        assert_eq!(total, Some(100));
+        assert_eq!(exp, Some(1801577169));
+
+        // Legacy wireguard outbound ignored in raw sing-box 1.14 JSON import
+        let wg_json = r#"{"outbounds":[{"type":"wireguard","tag":"wg","server":"1.2.3.4","server_port":51820}]}"#;
+        let (wg_nodes, _) = parse_subscription_body(wg_json, None);
+        assert!(wg_nodes.is_empty());
     }
 
     #[test]

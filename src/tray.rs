@@ -27,6 +27,10 @@ pub struct AppTray {
     icon_disconnected: Icon,
     icon_connected: Icon,
     last_connected: bool,
+    last_active: bool,
+    last_mode: VpnMode,
+    last_routing: RoutingPreset,
+    last_tooltip: String,
 }
 
 impl AppTray {
@@ -168,12 +172,17 @@ impl AppTray {
             icon_disconnected,
             icon_connected,
             last_connected: false,
+            last_active: false,
+            last_mode: initial_mode,
+            last_routing: initial_routing,
+            last_tooltip: "monovpn · Отключено".to_string(),
         })
     }
 
     pub fn update_status(
         &mut self,
         connected: bool,
+        active: bool,
         mode: VpnMode,
         routing: RoutingPreset,
         tooltip: &str,
@@ -186,13 +195,26 @@ impl AppTray {
                 self.icon_disconnected.clone()
             };
             let _ = self.tray.set_icon(Some(icon));
-            self.item_connect
-                .set_text(if connected { "Отключить" } else { "Подключить" });
         }
-        self.item_mode.set_text(format!("Режим: {}", mode.label()));
-        self.item_routing
-            .set_text(format!("Роутинг: {}", routing.label()));
-        let _ = self.tray.set_tooltip(Some(tooltip));
+        if active != self.last_active {
+            self.last_active = active;
+            self.item_connect
+                .set_text(if active { "Отключить" } else { "Подключить" });
+        }
+        if mode != self.last_mode {
+            self.last_mode = mode;
+            self.item_mode.set_text(format!("Режим: {}", mode.label()));
+        }
+        if routing != self.last_routing {
+            self.last_routing = routing;
+            self.item_routing
+                .set_text(format!("Роутинг: {}", routing.label()));
+        }
+        if tooltip != self.last_tooltip {
+            self.last_tooltip.clear();
+            self.last_tooltip.push_str(tooltip);
+            let _ = self.tray.set_tooltip(Some(tooltip));
+        }
     }
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {

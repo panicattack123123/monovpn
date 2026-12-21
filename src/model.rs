@@ -250,11 +250,30 @@ impl AppConfig {
                     Ok(cfg) => return cfg,
                     Err(e) => {
                         crate::win_api::append_app_log(&format!(
-                            "Failed to parse config.json (backing up to config.json.bak): {}",
+                            "Failed to parse config.json: {}",
                             e
                         ));
-                        let bak = Self::data_dir().join("config.json.bak");
-                        let _ = std::fs::copy(&path, &bak);
+                        if !clean.trim().is_empty() {
+                            let bak = Self::data_dir().join("config.json.bak");
+                            let bak_is_valid = std::fs::read_to_string(&bak)
+                                .ok()
+                                .map(|b| {
+                                    let bc = b.strip_prefix('\u{FEFF}').unwrap_or(&b);
+                                    serde_json::from_str::<AppConfig>(bc).is_ok()
+                                })
+                                .unwrap_or(false);
+                            let dst = if bak_is_valid {
+                                Self::data_dir().join("config.json.corrupt")
+                            } else {
+                                bak
+                            };
+                            if let Err(copy_err) = std::fs::copy(&path, &dst) {
+                                crate::win_api::append_app_log(&format!(
+                                    "Failed to back up corrupt config.json: {}",
+                                    copy_err
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -268,33 +287,58 @@ impl AppConfig {
 
     pub fn save(&self) {
         let dir = Self::data_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            crate::win_api::append_app_log(&format!("Failed to create config dir: {}", e));
             return;
         }
         let target = Self::config_file();
         let seq = UID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!("config.{}.{}.tmp", std::process::id(), seq));
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let written = (|| -> std::io::Result<()> {
-                let mut f = std::fs::File::create(&tmp)?;
-                f.write_all(json.as_bytes())?;
-                f.sync_all()?;
-                Ok(())
-            })();
-            if written.is_ok() {
-                let mut renamed = false;
-                for _ in 0..3 {
-                    if std::fs::rename(&tmp, &target).is_ok() {
-                        renamed = true;
-                        break;
+        match serde_json::to_string_pretty(self) {
+            Ok(json) => {
+                let written = (|| -> std::io::Result<()> {
+                    let mut f = std::fs::File::create(&tmp)?;
+                    f.write_all(json.as_bytes())?;
+                    f.sync_all()?;
+                    Ok(())
+                })();
+                match written {
+                    Ok(()) => {
+                        let mut last_err = None;
+                        let mut renamed = false;
+                        for attempt in 0..6u64 {
+                            match std::fs::rename(&tmp, &target) {
+                                Ok(()) => {
+                                    renamed = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    last_err = Some(e);
+                                    std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+                                }
+                            }
+                        }
+                        if !renamed {
+                            if let Some(e) = last_err {
+                                crate::win_api::append_app_log(&format!(
+                                    "Failed to atomically save config.json: {}",
+                                    e
+                                ));
+                            }
+                            let _ = std::fs::remove_file(&tmp);
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    Err(e) => {
+                        crate::win_api::append_app_log(&format!(
+                            "Failed to write temp config file: {}",
+                            e
+                        ));
+                        let _ = std::fs::remove_file(&tmp);
+                    }
                 }
-                if !renamed {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(e) => {
+                crate::win_api::append_app_log(&format!("Failed to serialize config.json: {}", e));
             }
         }
     }
@@ -465,9 +509,155 @@ pub fn format_timestamp_date(ts: i64) -> String {
     if ts <= 0 {
         return "—".to_string();
     }
-    match Local.timestamp_opt(ts, 0).single() {
+    // Some subscription panels return Unix timestamps in milliseconds
+    let secs = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+    match Local.timestamp_opt(secs, 0).single() {
         Some(dt) => dt.format("%d.%m.%Y").to_string(),
         None => "—".to_string(),
+    }
+}
+
+pub fn normalize_and_validate_rule(target: RuleTarget, input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Введите значение правила".to_string());
+    }
+    match target {
+        RuleTarget::DomainSuffix => {
+            let mut s = trimmed.to_lowercase();
+            if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+                s = rest.to_string();
+            }
+            if let Some((host_part, _)) = s.split_once('/') {
+                s = host_part.to_string();
+            }
+            if let Some((host_part, _)) = s.split_once('?') {
+                s = host_part.to_string();
+            }
+            if let Some((host_part, _)) = s.split_once(':') {
+                s = host_part.to_string();
+            }
+            let s = s.trim_end_matches('.').trim().to_string();
+            if s.is_empty() || s == "." || s.chars().any(char::is_whitespace) {
+                return Err("Некорректный домен (пример: youtube.com или .ru)".to_string());
+            }
+            Ok(s)
+        }
+        RuleTarget::DomainKeyword => {
+            let s = trimmed.to_lowercase();
+            if s.chars().any(char::is_whitespace) {
+                return Err("Ключевое слово не должно содержать пробелы".to_string());
+            }
+            Ok(s)
+        }
+        RuleTarget::ProcessName => {
+            let unquoted = trimmed.trim_matches('"').trim();
+            let base = unquoted
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(unquoted)
+                .trim();
+            if base.is_empty() {
+                return Err("Укажите имя процесса (пример: cs2.exe)".to_string());
+            }
+            Ok(base.to_string())
+        }
+        RuleTarget::IpCidr => {
+            use std::net::IpAddr;
+            if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+                let clean_ip = ip_part.trim().trim_matches(['[', ']']);
+                let ip = clean_ip.parse::<IpAddr>().map_err(|_| {
+                    "Некорректный IP / CIDR (пример: 192.168.1.0/24 или 2001:db8::/32)".to_string()
+                })?;
+                let prefix = prefix_part.trim().parse::<u8>().map_err(|_| {
+                    "Некорректная маска CIDR (0–32 для IPv4, 0–128 для IPv6)".to_string()
+                })?;
+                let max_prefix = match ip {
+                    IpAddr::V4(_) => 32,
+                    IpAddr::V6(_) => 128,
+                };
+                if prefix > max_prefix {
+                    return Err(format!("Маска CIDR должна быть 0–{}", max_prefix));
+                }
+                Ok(format!("{}/{}", ip, prefix))
+            } else {
+                let clean_ip = trimmed.trim_matches(['[', ']']);
+                match clean_ip.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(ip)) => Ok(format!("{}/32", ip)),
+                    Ok(IpAddr::V6(ip)) => Ok(format!("{}/128", ip)),
+                    Err(_) => Err(
+                        "Некорректный IP / CIDR (пример: 192.168.1.0/24 или 1.1.1.1/32)"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_and_validate_rule() {
+        assert_eq!(
+            normalize_and_validate_rule(RuleTarget::DomainSuffix, "https://YouTube.com/watch?v=1")
+                .unwrap(),
+            "youtube.com"
+        );
+        assert_eq!(
+            normalize_and_validate_rule(RuleTarget::DomainSuffix, " .RU ").unwrap(),
+            ".ru"
+        );
+        assert!(normalize_and_validate_rule(RuleTarget::DomainSuffix, "bad domain.com").is_err());
+        assert!(normalize_and_validate_rule(RuleTarget::DomainSuffix, ".").is_err());
+
+        assert_eq!(
+            normalize_and_validate_rule(RuleTarget::DomainKeyword, " Google ").unwrap(),
+            "google"
+        );
+        assert!(normalize_and_validate_rule(RuleTarget::DomainKeyword, "foo bar").is_err());
+
+        assert_eq!(
+            normalize_and_validate_rule(
+                RuleTarget::ProcessName,
+                r#""C:\Program Files\Discord\Discord.exe""#
+            )
+            .unwrap(),
+            "Discord.exe"
+        );
+
+        assert_eq!(
+            normalize_and_validate_rule(RuleTarget::IpCidr, "1.1.1.1").unwrap(),
+            "1.1.1.1/32"
+        );
+        assert_eq!(
+            normalize_and_validate_rule(RuleTarget::IpCidr, "[2001:db8::1]").unwrap(),
+            "2001:db8::1/128"
+        );
+        assert_eq!(
+            normalize_and_validate_rule(RuleTarget::IpCidr, "192.168.1.0/24").unwrap(),
+            "192.168.1.0/24"
+        );
+        assert!(normalize_and_validate_rule(RuleTarget::IpCidr, "192.168.1.0/33").is_err());
+        assert!(normalize_and_validate_rule(RuleTarget::IpCidr, "not-an-ip").is_err());
+    }
+
+    #[test]
+    fn test_format_helpers_edge_cases() {
+        assert_eq!(format_bytes(0), "0 Б");
+        assert_eq!(format_bytes(u64::MAX), "17179869184.00 ГБ");
+        assert_eq!(format_speed(0), "0 Б/с");
+        assert_eq!(format_uptime(0), "00:00");
+        assert_eq!(format_uptime(3661), "01:01:01");
+        assert_eq!(format_timestamp_date(0), "—");
+        assert_eq!(format_timestamp_date(-100), "—");
+        // Milliseconds vs seconds produce the same formatted date
+        assert_eq!(
+            format_timestamp_date(1_801_577_169),
+            format_timestamp_date(1_801_577_169_000)
+        );
     }
 }
 

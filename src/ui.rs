@@ -10,27 +10,28 @@ use mono_core::updater::{open_url, UpdaterHandle};
 use mono_core::widgets::update_badge_button;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::model::{
-    format_bytes, format_speed, format_timestamp_date, format_uptime, new_uid, AppConfig,
-    ConnectionState, RoutingPreset, RoutingRule, RuleAction, RuleTarget, SubscriptionInfo,
-    TelemetrySnapshot, VpnMode,
+    format_bytes, format_speed, format_timestamp_date, format_uptime, new_uid,
+    normalize_and_validate_rule, AppConfig, ConnectionState, RoutingPreset, RoutingRule,
+    RuleAction, RuleTarget, SubscriptionInfo, TelemetrySnapshot, VpnMode,
 };
 use crate::parser::{parse_subscription_body, parse_uri};
 use crate::singbox::{
-    check_singbox_config, find_singbox_exe, get_singbox_version, ControllerCmd, VpnController,
+    find_singbox_exe, get_singbox_version, is_valid_dns_spec, ControllerCmd, VpnController,
 };
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style, get_autostart_state, get_clipboard_text, get_device_hwid, hide_hwnd,
-    is_elevated, is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor,
-    relaunch_as_admin, set_autostart, set_system_proxy, show_hwnd_on_cursor_monitor,
-    spawn_hidden_poll_guard, spawn_hotkey_listener, wake_hidden_hwnd, AutostartState,
-    DeviceIdentity, SingleInstanceGuard,
+    apply_dwm_style, emergency_reset_system_proxy, get_autostart_state, get_clipboard_text,
+    get_device_hwid, hide_hwnd, is_elevated, is_window_visible, park_hwnd_offscreen,
+    position_hwnd_on_cursor_monitor, relaunch_as_admin, set_autostart, set_system_proxy,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, spawn_hotkey_listener, wake_hidden_hwnd,
+    AutostartState, DeviceIdentity, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +87,13 @@ pub struct MonovpnApp {
     autostart: AutostartState,
     device: DeviceIdentity,
     singbox_version: Option<String>,
+    singbox_path: Option<PathBuf>,
+    core_probe_rx: Option<Receiver<(Option<String>, Option<PathBuf>)>>,
     last_core_check: Instant,
     last_tray_update: Instant,
     last_tray_retry: Instant,
+    last_hide_tray_check: Instant,
+    hide_tray_cached: bool,
     last_tray_state_tag: u8,
     hotkey_rx: Receiver<()>,
     hotkey_enabled_flag: Arc<AtomicBool>,
@@ -179,14 +184,18 @@ impl MonovpnApp {
                 true,
             ));
 
-        let tray = AppTray::new(
-            cc.egui_ctx.clone(),
-            visible.clone(),
-            hwnd,
-            init_mode,
-            init_routing,
-        )
-        .ok();
+        let tray = if crate::win_api::should_hide_tray() {
+            None
+        } else {
+            AppTray::new(
+                cc.egui_ctx.clone(),
+                visible.clone(),
+                hwnd,
+                init_mode,
+                init_routing,
+            )
+            .ok()
+        };
         let guard = Arc::new(instance_guard);
         let watcher_stop = Arc::new(AtomicBool::new(false));
         let watcher_thread = Some(spawn_instance_watcher(
@@ -262,9 +271,13 @@ impl MonovpnApp {
             autostart: get_autostart_state(),
             device: get_device_hwid(),
             singbox_version: get_singbox_version(),
+            singbox_path: find_singbox_exe(),
+            core_probe_rx: None,
             last_core_check: Instant::now(),
             last_tray_update: Instant::now() - Duration::from_secs(5),
             last_tray_retry: Instant::now(),
+            last_hide_tray_check: Instant::now(),
+            hide_tray_cached: crate::win_api::should_hide_tray(),
             last_tray_state_tag: 255,
             hotkey_rx,
             hotkey_enabled_flag,
@@ -378,6 +391,19 @@ impl MonovpnApp {
         }
     }
 
+    fn spawn_core_probe(&mut self) {
+        if self.core_probe_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.core_probe_rx = Some(rx);
+        std::thread::spawn(move || {
+            let ver = get_singbox_version();
+            let path = find_singbox_exe();
+            let _ = tx.send((ver, path));
+        });
+    }
+
     fn switch_mode(&mut self, new_mode: VpnMode) {
         let changed = if let Ok(mut cfg) = self.ctrl.config.lock() {
             if cfg.settings.mode != new_mode {
@@ -391,13 +417,18 @@ impl MonovpnApp {
             false
         };
         if changed {
-            let is_connected = self
+            let is_active = self
                 .ctrl
                 .telemetry
                 .lock()
-                .map(|t| matches!(t.state, ConnectionState::Connected))
+                .map(|t| {
+                    matches!(
+                        t.state,
+                        ConnectionState::Connected | ConnectionState::Connecting
+                    )
+                })
                 .unwrap_or(false);
-            if is_connected {
+            if is_active {
                 self.ctrl.send(ControllerCmd::Reconnect);
             }
         }
@@ -456,11 +487,17 @@ impl MonovpnApp {
                 }
                 TrayAction::CycleRouting => {
                     let changed = if let Ok(mut cfg) = self.ctrl.config.lock() {
+                        let has_custom = cfg.settings.custom_rules.iter().any(|r| r.enabled);
                         let next = match cfg.settings.routing_preset {
                             RoutingPreset::BypassRuAndLan => RoutingPreset::Global,
-                            RoutingPreset::Global | RoutingPreset::CustomOnly => {
-                                RoutingPreset::BypassRuAndLan
+                            RoutingPreset::Global => {
+                                if has_custom {
+                                    RoutingPreset::CustomOnly
+                                } else {
+                                    RoutingPreset::BypassRuAndLan
+                                }
                             }
+                            RoutingPreset::CustomOnly => RoutingPreset::BypassRuAndLan,
                         };
                         cfg.settings.routing_preset = next;
                         cfg.save();
@@ -469,13 +506,18 @@ impl MonovpnApp {
                         false
                     };
                     if changed {
-                        let is_conn = self
+                        let is_active = self
                             .ctrl
                             .telemetry
                             .lock()
-                            .map(|t| matches!(t.state, ConnectionState::Connected))
+                            .map(|t| {
+                                matches!(
+                                    t.state,
+                                    ConnectionState::Connected | ConnectionState::Connecting
+                                )
+                            })
                             .unwrap_or(false);
-                        if is_conn {
+                        if is_active {
                             self.ctrl.send(ControllerCmd::Reconnect);
                         }
                     }
@@ -494,7 +536,28 @@ impl MonovpnApp {
             }
         }
 
-        if self.tray.is_none() && self.last_tray_retry.elapsed() >= Duration::from_secs(2) {
+        if let Some(msg) = self.ctrl.take_toast() {
+            self.show_toast(msg);
+        }
+
+        if let Some(ref rx) = self.core_probe_rx {
+            if let Ok((ver, path)) = rx.try_recv() {
+                self.singbox_version = ver;
+                self.singbox_path = path;
+                self.core_probe_rx = None;
+            }
+        }
+
+        if self.last_hide_tray_check.elapsed() >= Duration::from_secs(1) {
+            self.last_hide_tray_check = Instant::now();
+            self.hide_tray_cached = crate::win_api::should_hide_tray();
+        }
+
+        if self.hide_tray_cached {
+            if self.tray.is_some() {
+                self.tray = None;
+            }
+        } else if self.tray.is_none() && self.last_tray_retry.elapsed() >= Duration::from_secs(2) {
             self.last_tray_retry = Instant::now();
             let (mode, routing) = self
                 .ctrl
@@ -514,14 +577,14 @@ impl MonovpnApp {
         }
 
         if self.ctrl.core_version_dirty.swap(false, Ordering::SeqCst) {
-            self.singbox_version = get_singbox_version();
+            self.spawn_core_probe();
             self.show_toast("Ядро sing-box обновлено");
         } else if self.last_core_check.elapsed() >= Duration::from_secs(4) {
             self.last_core_check = Instant::now();
             if !self.ctrl.busy_core_download.load(Ordering::Relaxed)
                 && self.singbox_version.is_none()
             {
-                self.singbox_version = get_singbox_version();
+                self.spawn_core_probe();
             }
         }
 
@@ -550,6 +613,10 @@ impl MonovpnApp {
                 .unwrap_or((VpnMode::Tun, RoutingPreset::BypassRuAndLan));
             if let Ok(tel) = self.ctrl.telemetry.lock() {
                 let connected = matches!(tel.state, ConnectionState::Connected);
+                let active = matches!(
+                    tel.state,
+                    ConnectionState::Connected | ConnectionState::Connecting
+                );
                 let display_mode = match tel.state {
                     ConnectionState::Connected | ConnectionState::Connecting => tel.active_mode,
                     _ => cfg_mode,
@@ -571,7 +638,7 @@ impl MonovpnApp {
                     }
                 };
                 if let Some(ref mut tray) = self.tray {
-                    tray.update_status(connected, display_mode, routing, &tip);
+                    tray.update_status(connected, active, display_mode, routing, &tip);
                 }
             }
         }
@@ -584,6 +651,9 @@ impl MonovpnApp {
             return false;
         }
         let (esc, next_tab) = ctx.input(|i| {
+            if !i.modifiers.is_none() {
+                return (false, None);
+            }
             let esc = i.key_pressed(Key::Escape);
             let tab = if i.key_pressed(Key::Num1) {
                 Some(Tab::Overview)
@@ -718,19 +788,15 @@ impl MonovpnApp {
     }
 
     fn add_quick_rule(&mut self, target: RuleTarget, value: String, action: RuleAction) -> bool {
-        let mut val = value.trim().to_string();
-        if val.is_empty() {
-            return false;
-        }
-        if target == RuleTarget::IpCidr {
-            match validate_and_normalize_ip_cidr(&val) {
-                Ok(norm) => val = norm,
-                Err(msg) => {
+        let val = match normalize_and_validate_rule(target, &value) {
+            Ok(norm) => norm,
+            Err(msg) => {
+                if !value.trim().is_empty() {
                     self.show_toast(msg);
-                    return false;
                 }
+                return false;
             }
-        }
+        };
         let mut added = false;
         if let Ok(mut cfg) = self.ctrl.config.lock() {
             if let Some(existing) = cfg
@@ -755,13 +821,18 @@ impl MonovpnApp {
         }
         if added {
             self.show_toast(format!("Правило: {} → {}", val, action.label()));
-            let is_conn = self
+            let is_active = self
                 .ctrl
                 .telemetry
                 .lock()
-                .map(|t| matches!(t.state, ConnectionState::Connected))
+                .map(|t| {
+                    matches!(
+                        t.state,
+                        ConnectionState::Connected | ConnectionState::Connecting
+                    )
+                })
                 .unwrap_or(false);
-            if is_conn {
+            if is_active {
                 self.ctrl.send(ControllerCmd::Reconnect);
             }
         }
@@ -793,37 +864,13 @@ fn spawn_instance_watcher(
     })
 }
 
-fn validate_and_normalize_ip_cidr(input: &str) -> Result<String, String> {
-    let trimmed = input.trim();
-    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
-        let clean_ip = ip_part.trim().trim_matches(['[', ']']);
-        let ip = clean_ip.parse::<IpAddr>().map_err(|_| {
-            "Некорректный IP / CIDR (пример: 192.168.1.0/24 или 2001:db8::/32)".to_string()
-        })?;
-        let prefix = prefix_part.trim().parse::<u8>().map_err(|_| {
-            "Некорректная маска CIDR (0–32 для IPv4, 0–128 для IPv6)".to_string()
-        })?;
-        let max_prefix = match ip {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        if prefix > max_prefix {
-            return Err(format!("Маска CIDR должна быть 0–{}", max_prefix));
-        }
-        Ok(format!("{}/{}", ip, prefix))
-    } else {
-        let clean_ip = trimmed.trim_matches(['[', ']']);
-        match clean_ip.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => Ok(format!("{}/32", ip)),
-            Ok(IpAddr::V6(ip)) => Ok(format!("{}/128", ip)),
-            Err(_) => Err(
-                "Некорректный IP / CIDR (пример: 192.168.1.0/24 или 1.1.1.1/32)".to_string(),
-            ),
-        }
-    }
-}
-
 impl eframe::App for MonovpnApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.release_instance_guard();
+        self.ctrl.shutdown();
+        emergency_reset_system_proxy();
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         clear_color()
     }
@@ -2678,11 +2725,23 @@ impl MonovpnApp {
                         }
                         c.save();
                     }
+                    if matches!(
+                        tel.state,
+                        ConnectionState::Connected | ConnectionState::Connecting
+                    ) {
+                        self.ctrl.send(ControllerCmd::Reconnect);
+                    }
                 }
                 if let Some(id) = delete_id {
                     if let Ok(mut c) = self.ctrl.config.lock() {
                         c.settings.custom_rules.retain(|x| x.id != id);
                         c.save();
+                    }
+                    if matches!(
+                        tel.state,
+                        ConnectionState::Connected | ConnectionState::Connecting
+                    ) {
+                        self.ctrl.send(ControllerCmd::Reconnect);
                     }
                 }
             }
@@ -2894,8 +2953,10 @@ impl MonovpnApp {
                         (Some(mp), Some(cp)) if mp == cp => {
                             self.show_toast("Mixed порт и Clash API порт должны отличаться");
                         }
-                        _ if remote_dns.is_empty() || direct_dns.is_empty() => {
-                            self.show_toast("Укажите адреса Remote DNS и Direct DNS");
+                        _ if !is_valid_dns_spec(&remote_dns) || !is_valid_dns_spec(&direct_dns) => {
+                            self.show_toast(
+                                "Некорректный DNS (пример: 1.1.1.1, 77.88.8.8:53 или https://1.1.1.1/dns-query)",
+                            );
                         }
                         (Some(mp), Some(cp)) => {
                             if let Ok(mut cfg) = self.ctrl.config.lock() {
@@ -2909,13 +2970,18 @@ impl MonovpnApp {
                             self.clash_port_buf = cp.to_string();
                             self.remote_dns_buf = remote_dns;
                             self.direct_dns_buf = direct_dns;
-                            let is_conn = self
+                            let is_active = self
                                 .ctrl
                                 .telemetry
                                 .lock()
-                                .map(|t| matches!(t.state, ConnectionState::Connected))
+                                .map(|t| {
+                                    matches!(
+                                        t.state,
+                                        ConnectionState::Connected | ConnectionState::Connecting
+                                    )
+                                })
                                 .unwrap_or(false);
-                            if is_conn {
+                            if is_active {
                                 self.ctrl.send(ControllerCmd::Reconnect);
                             }
                             self.show_toast("Сетевые настройки сохранены");
@@ -2932,16 +2998,14 @@ impl MonovpnApp {
                     self.ctrl.send(ControllerCmd::DownloadCore);
                 }
 
-                if mono_button(ui, "Проверить конфиг").clicked() {
-                    let res = self.ctrl.config.lock().ok().and_then(|c| {
-                        c.selected_server()
-                            .map(|s| check_singbox_config(&c, s))
-                    });
-                    match res {
-                        Some(Ok(())) => self.show_toast("Конфиг sing-box корректен"),
-                        Some(Err(e)) => self.show_toast(format!("Ошибка конфига: {}", e)),
-                        None => self.show_toast("Сначала выберите сервер"),
-                    }
+                let busy_chk = self.ctrl.busy_config_check.load(Ordering::Relaxed);
+                let chk_lbl = if busy_chk {
+                    "Проверка..."
+                } else {
+                    "Проверить конфиг"
+                };
+                if mono_button(ui, chk_lbl).clicked() && !busy_chk {
+                    self.ctrl.send(ControllerCmd::CheckConfig);
                 }
             });
 
@@ -2950,7 +3014,8 @@ impl MonovpnApp {
                 Some(v) => format!(
                     "Статус: Найден ({}) · {}",
                     v,
-                    find_singbox_exe()
+                    self.singbox_path
+                        .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default()
                 ),

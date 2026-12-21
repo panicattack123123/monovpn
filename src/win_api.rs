@@ -1,10 +1,10 @@
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use mono_core::win::{
@@ -13,10 +13,41 @@ pub use mono_core::win::{
     to_wide, wake_hidden_hwnd,
 };
 
+static NO_TRAY_CLI: OnceLock<bool> = OnceLock::new();
+static SYSTEM_PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn should_hide_tray() -> bool {
+    let cli_flag = *NO_TRAY_CLI.get_or_init(|| std::env::args().any(|a| a == "--no-tray"));
+    if cli_flag {
+        return true;
+    }
+    unsafe {
+        let name = to_wide("Local\\monohub_hide_child_trays");
+        let h = windows_sys::Win32::System::Threading::OpenMutexW(
+            0x0010_0000,
+            0,
+            name.as_ptr(),
+        );
+        if !h.is_null() {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            GetLastError() == ERROR_ACCESS_DENIED
+        }
+    }
+}
+
+pub fn emergency_reset_system_proxy() {
+    if SYSTEM_PROXY_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = set_system_proxy(false, "");
+    }
+}
+
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE,
-    WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Networking::WinInet::{
     InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
@@ -33,7 +64,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
@@ -47,10 +78,30 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    PeekMessageW, MSG, PM_REMOVE, SW_SHOW, WM_HOTKEY,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+    RegisterClassW, UnregisterClassW, MSG, PM_REMOVE, SW_SHOW, WM_ENDSESSION, WM_HOTKEY,
+    WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
 
 pub fn append_app_log(msg: &str) {
+    // Non-deadlocking lock acquisition so panic hooks inside any thread never hang
+    let mut guard = None;
+    for _ in 0..5 {
+        match LOG_LOCK.try_lock() {
+            Ok(g) => {
+                guard = Some(g);
+                break;
+            }
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                guard = Some(p.into_inner());
+                break;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     let dir = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -59,24 +110,64 @@ pub fn append_app_log(msg: &str) {
         return;
     }
     let path = dir.join("monovpn.log");
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 256 * 1024 {
-            let _ = std::fs::remove_file(&path);
-        }
+    let truncate = guard.is_some()
+        && std::fs::metadata(&path)
+            .map(|m| m.len() > 256 * 1024)
+            .unwrap_or(false);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true);
+    if truncate {
+        opts.write(true).truncate(true);
+    } else {
+        opts.append(true);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+
+    if let Ok(mut f) = opts.open(&path) {
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let _ = writeln!(f, "[{}] {}", ts, msg);
     }
+    drop(guard);
 }
 
-pub fn kill_stale_singbox() {
-    let _ = Command::new("taskkill.exe")
-        .args(["/F", "/IM", "sing-box.exe"])
+pub fn kill_stale_singbox(expected_exe: Option<&Path>, runtime_config: &Path) {
+    // Fast path: check if any sing-box.exe process exists at all
+    let list_out = Command::new("tasklist.exe")
+        .args(["/FI", "IMAGENAME eq sing-box.exe", "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(out) = list_out {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !text.to_lowercase().contains("sing-box.exe") {
+            return;
+        }
+    }
+
+    // Kill only sing-box.exe instances belonging to monovpn (matching our exe path or runtime_config.json)
+    let exe_esc = expected_exe
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let cfg_esc = runtime_config.to_string_lossy().replace('\'', "''");
+    let data_dir_esc = std::env::var("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("monovpn").join("sing-box.exe"))
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+
+    let ps_script = format!(
+        "$targetExe = '{}'; $dataExe = '{}'; $targetCfg = '{}'; \
+         Get-CimInstance Win32_Process -Filter \"Name='sing-box.exe'\" | ForEach-Object {{ \
+           $ep = [string]$_.ExecutablePath; $cl = [string]$_.CommandLine; \
+           if (($targetExe -ne '' -and $ep -ieq $targetExe) -or \
+               ($dataExe -ne '' -and $ep -ieq $dataExe) -or \
+               ($targetCfg -ne '' -and $cl -and $cl.IndexOf($targetCfg, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {{ \
+             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue \
+           }} \
+         }}",
+        exe_esc, data_dir_esc, cfg_esc
+    );
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
 }
@@ -114,7 +205,13 @@ impl ChildJobObject {
     pub fn assign(&self, raw_proc_handle: isize) {
         if !self.handle.is_null() && raw_proc_handle != 0 {
             unsafe {
-                let _ = AssignProcessToJobObject(self.handle, raw_proc_handle as HANDLE);
+                if AssignProcessToJobObject(self.handle, raw_proc_handle as HANDLE) == 0 {
+                    let err = GetLastError();
+                    append_app_log(&format!(
+                        "AssignProcessToJobObject failed (err={}); child cleanup will rely on shutdown",
+                        err
+                    ));
+                }
             }
         }
     }
@@ -144,10 +241,16 @@ unsafe impl Sync for SingleInstanceGuard {}
 fn signal_existing_instance() {
     unsafe {
         let ev_w = to_wide(SHOW_EVENT_NAME);
-        let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_w.as_ptr());
-        if !ev.is_null() {
-            SetEvent(ev);
-            CloseHandle(ev);
+        for attempt in 0..5 {
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_w.as_ptr());
+            if !ev.is_null() {
+                SetEvent(ev);
+                CloseHandle(ev);
+                return;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -257,8 +360,20 @@ pub fn is_elevated() -> bool {
     }
 }
 
+pub fn build_relaunch_args(extra_no_elevate: bool) -> String {
+    let mut parts = Vec::new();
+    if extra_no_elevate {
+        parts.push("--no-elevate");
+    }
+    if std::env::args().any(|a| a == "--no-tray") {
+        parts.push("--no-tray");
+    }
+    parts.join(" ")
+}
+
 pub fn relaunch_as_admin() -> Result<(), String> {
-    relaunch_as_admin_with_args("")
+    let args = build_relaunch_args(true);
+    relaunch_as_admin_with_args(&args)
 }
 
 pub fn relaunch_as_admin_with_args(args: &str) -> Result<(), String> {
@@ -326,7 +441,7 @@ pub fn set_system_proxy(enable: bool, server_addr: &str) -> Result<(), String> {
 
             let val_ovr_w = to_wide("ProxyOverride");
             let ovr_w = to_wide(
-                "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*.*;172.30.*;172.31.*;192.168.*;<local>",
+                "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>",
             );
             r3 = RegSetValueExW(
                 hkey,
@@ -354,6 +469,7 @@ pub fn set_system_proxy(enable: bool, server_addr: &str) -> Result<(), String> {
         );
 
         if r1 == 0 && r2 == 0 && r3 == 0 {
+            SYSTEM_PROXY_ACTIVE.store(enable, Ordering::SeqCst);
             Ok(())
         } else {
             Err(format!("Не удалось обновить системный прокси: {}, {}, {}", r1, r2, r3))
@@ -491,6 +607,8 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 fn build_autostart_task_xml(exe: &str, exe_dir: &str, run_level: &str) -> Vec<u8> {
@@ -663,11 +781,27 @@ pub fn get_device_hwid() -> DeviceIdentity {
 pub fn get_clipboard_text() -> Option<String> {
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if !opened {
             return None;
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let byte_size = GlobalSize(handle);
+        let max_units = (byte_size / 2).min(256 * 1024);
+        if max_units == 0 {
             CloseClipboard();
             return None;
         }
@@ -677,7 +811,7 @@ pub fn get_clipboard_text() -> Option<String> {
             return None;
         }
         let mut len = 0usize;
-        while *ptr.add(len) != 0 && len < 256 * 1024 {
+        while len < max_units && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
@@ -688,6 +822,24 @@ pub fn get_clipboard_text() -> Option<String> {
     }
 }
 
+unsafe extern "system" fn session_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                emergency_reset_system_proxy();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 pub fn spawn_hotkey_listener(
     tx: Sender<()>,
     stop: Arc<AtomicBool>,
@@ -695,6 +847,41 @@ pub fn spawn_hotkey_listener(
     hwnd: isize,
 ) {
     std::thread::spawn(move || unsafe {
+        // Hidden top-level window on this message-pumping thread so Windows logoff/shutdown
+        // delivers WM_ENDSESSION and resets the system proxy reliably.
+        let class_name = to_wide("MonovpnSessionHelperClass");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(session_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: std::ptr::null_mut(),
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let class_atom = RegisterClassW(&wc);
+        let helper_hwnd = if class_atom != 0 {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        } else {
+            std::ptr::null_mut()
+        };
+
         let mut registered = false;
         let mut last_attempt: Option<Instant> = None;
         let mut backoff = Duration::from_secs(2);
@@ -744,12 +931,20 @@ pub fn spawn_hotkey_listener(
                 if msg.message == WM_HOTKEY && msg.wParam == 1 {
                     let _ = tx.send(());
                     wake_hidden_hwnd(hwnd);
+                } else {
+                    DispatchMessageW(&msg);
                 }
             }
             std::thread::sleep(Duration::from_millis(60));
         }
         if registered {
             UnregisterHotKey(std::ptr::null_mut(), 1);
+        }
+        if !helper_hwnd.is_null() {
+            DestroyWindow(helper_hwnd);
+        }
+        if class_atom != 0 {
+            UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
         }
     });
 }

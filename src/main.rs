@@ -12,10 +12,14 @@ use model::{AppConfig, VpnMode};
 use singbox::{ControllerCmd, VpnController};
 use std::sync::Arc;
 use ui::MonovpnApp;
-use win_api::{append_app_log, is_elevated, relaunch_as_admin, SingleInstanceGuard};
+use win_api::{
+    append_app_log, emergency_reset_system_proxy, is_elevated, relaunch_as_admin,
+    SingleInstanceGuard,
+};
 
 fn main() -> eframe::Result<()> {
     std::panic::set_hook(Box::new(|info| {
+        emergency_reset_system_proxy();
         append_app_log(&format!("PANIC: {}", info));
     }));
 
