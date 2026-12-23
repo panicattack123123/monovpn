@@ -7,7 +7,7 @@ use mono_core::theme::{
     BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use mono_core::updater::{open_url, UpdaterHandle};
-use mono_core::widgets::update_badge_button;
+use mono_core::widgets::{update_badge_interactive, update_modal_overlay};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -1024,6 +1024,20 @@ impl eframe::App for MonovpnApp {
             }
         });
 
+        let mut restart_for_update = false;
+        update_modal_overlay(ctx, &self.updater, "monovpn", true, || {
+            restart_for_update = true;
+        });
+        if restart_for_update {
+            if let Ok(c) = self.ctrl.config.lock() {
+                c.save();
+            }
+            self.ctrl.shutdown();
+            self.force_quit = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
         // Schedule next frame strictly without arming timers on hidden windows
         if self.pending_reveal {
             ctx.request_repaint();
@@ -1140,22 +1154,7 @@ impl MonovpnApp {
             if header_icon_btn(ui, "—", "Свернуть в панель задач").clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
-            let upd = self.updater.snapshot();
-            if let Some(ref info) = upd.info {
-                let skipped = self
-                    .ctrl
-                    .config
-                    .lock()
-                    .map(|c| c.skipped_update_tag.clone())
-                    .unwrap_or_default();
-                update_badge_button(
-                    ui,
-                    info,
-                    &skipped,
-                    "Доступно обновление monovpn — открыть релиз на GitHub",
-                    24.0,
-                );
-            }
+            update_badge_interactive(ui, &self.updater, true, 24.0);
         });
     }
 
@@ -3168,8 +3167,8 @@ impl MonovpnApp {
 
                 if let Some(ref info) = upd.info {
                     if info.is_newer {
-                        if mono_button(ui, "Открыть релиз").clicked() {
-                            open_url(&info.release_url);
+                        if mono_button(ui, "Обновить").clicked() {
+                            self.updater.open_modal();
                         }
                         let is_skipped = skipped_tag == info.latest_tag;
                         let skip_lbl = if is_skipped {

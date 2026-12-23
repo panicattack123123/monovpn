@@ -18,6 +18,8 @@ use win_api::{
 };
 
 fn main() -> eframe::Result<()> {
+    mono_core::updater::cleanup_old_update_files();
+
     std::panic::set_hook(Box::new(|info| {
         emergency_reset_system_proxy();
         append_app_log(&format!("PANIC: {}", info));

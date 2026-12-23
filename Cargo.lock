@@ -1627,17 +1627,18 @@ dependencies = [
 
 [[package]]
 name = "mono-core"
-version = "0.1.0"
-source = "git+https://github.com/panicattack123123/mono-core.git#aa3eadcbf1403e45fdd2531ef9983dca918dc157"
+version = "0.2.0"
+source = "git+https://github.com/panicattack123123/mono-core.git#fe2d39f6abd092761328349f6db596e345d5bd9b"
 dependencies = [
  "egui",
  "serde_json",
+ "sha2",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "monovpn"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "chrono",
@@ -2410,7 +2411,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
