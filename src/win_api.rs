@@ -1,8 +1,8 @@
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,6 +16,17 @@ pub use mono_core::win::{
 static NO_TRAY_CLI: OnceLock<bool> = OnceLock::new();
 static SYSTEM_PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOG_LOCK: Mutex<()> = Mutex::new(());
+static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
+static POWER_RESUME_SEQ: AtomicU64 = AtomicU64::new(0);
+static NETWORK_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn power_resume_seq() -> u64 {
+    POWER_RESUME_SEQ.load(Ordering::SeqCst)
+}
+
+pub fn network_change_seq() -> u64 {
+    NETWORK_CHANGE_SEQ.load(Ordering::SeqCst)
+}
 
 pub fn should_hide_tray() -> bool {
     let cli_flag = *NO_TRAY_CLI.get_or_init(|| std::env::args().any(|a| a == "--no-tray"));
@@ -49,14 +60,22 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
     LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    CancelMibChangeNotify2, ConvertInterfaceLuidToAlias, NotifyRouteChange2, MIB_IPFORWARD_ROW2,
+    MIB_NOTIFICATION_TYPE,
+};
 use windows_sys::Win32::Networking::WinInet::{
     InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
 };
+use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_C_EVENT,
 };
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::JobObjects::{
@@ -79,8 +98,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    RegisterClassW, UnregisterClassW, MSG, PM_REMOVE, SW_SHOW, WM_ENDSESSION, WM_HOTKEY,
-    WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+    RegisterClassW, UnregisterClassW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE, SW_SHOW, WM_ENDSESSION, WM_HOTKEY,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
 
 pub fn append_app_log(msg: &str) {
@@ -110,14 +130,22 @@ pub fn append_app_log(msg: &str) {
         return;
     }
     let path = dir.join("monovpn.log");
-    let truncate = guard.is_some()
+    let mut fallback_truncate = false;
+    if guard.is_some()
         && std::fs::metadata(&path)
             .map(|m| m.len() > 256 * 1024)
-            .unwrap_or(false);
+            .unwrap_or(false)
+    {
+        let old_path = dir.join("monovpn.log.old");
+        let _ = std::fs::remove_file(&old_path);
+        if std::fs::rename(&path, &old_path).is_err() {
+            fallback_truncate = true;
+        }
+    }
 
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true);
-    if truncate {
+    if fallback_truncate {
         opts.write(true).truncate(true);
     } else {
         opts.append(true);
@@ -128,6 +156,72 @@ pub fn append_app_log(msg: &str) {
         let _ = writeln!(f, "[{}] {}", ts, msg);
     }
     drop(guard);
+}
+
+/// Attempts graceful shutdown via Windows CTRL_C_EVENT so sing-box runs `instance.Close()`
+/// (cleaning up Wintun adapter, routes, DNS, and WFP session), falling back to TerminateProcess.
+pub fn graceful_stop_child(child: &mut Child, timeout: Duration) -> bool {
+    if let Ok(Some(_)) = child.try_wait() {
+        return true;
+    }
+    let pid = child.id();
+    let signaled = {
+        let _lock = CONSOLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut ok = false;
+            if AttachConsole(pid) != 0 {
+                // Ignore CTRL_C_EVENT in parent while delivering it to the child's hidden console
+                SetConsoleCtrlHandler(None, 1);
+                ok = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
+                if ok {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                FreeConsole();
+                SetConsoleCtrlHandler(None, 0);
+            }
+            ok
+        }
+    };
+
+    if signaled {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        append_app_log(&format!(
+            "sing-box (pid={}) did not exit within {}ms after CTRL_C_EVENT; forcing terminate",
+            pid,
+            timeout.as_millis()
+        ));
+    }
+
+    if let Err(e) = child.kill() {
+        append_app_log(&format!("child.kill() for pid={} failed: {}", pid, e));
+    }
+    let _ = child.wait();
+    false
+}
+
+pub fn flush_dns_cache() {
+    std::thread::spawn(|| {
+        match Command::new("ipconfig.exe")
+            .arg("/flushdns")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(out) if !out.status.success() => {
+                append_app_log(&format!("ipconfig /flushdns exited with {}", out.status));
+            }
+            Err(e) => {
+                append_app_log(&format!("ipconfig /flushdns failed: {}", e));
+            }
+            _ => {}
+        }
+    });
 }
 
 pub fn kill_stale_singbox(expected_exe: Option<&Path>, runtime_config: &Path) {
@@ -161,15 +255,94 @@ pub fn kill_stale_singbox(expected_exe: Option<&Path>, runtime_config: &Path) {
            if (($targetExe -ne '' -and $ep -ieq $targetExe) -or \
                ($dataExe -ne '' -and $ep -ieq $dataExe) -or \
                ($targetCfg -ne '' -and $cl -and $cl.IndexOf($targetCfg, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {{ \
-             Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue \
+             Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop \
            }} \
          }}",
         exe_esc, data_dir_esc, cfg_esc
     );
-    let _ = Command::new("powershell.exe")
+    match Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .output()
+    {
+        Ok(out) if !out.status.success() => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            append_app_log(&format!(
+                "kill_stale_singbox failed (status={}): {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+        Err(e) => {
+            append_app_log(&format!("kill_stale_singbox spawn error: {}", e));
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn route_change_cb(
+    _caller_context: *const core::ffi::c_void,
+    row: *const MIB_IPFORWARD_ROW2,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if row.is_null() {
+        return;
+    }
+    // React only to default route (0.0.0.0/0 or ::/0) changes on non-TUN physical interfaces
+    if (*row).DestinationPrefix.PrefixLength != 0 {
+        return;
+    }
+    let mut alias_buf = [0u16; 257];
+    if ConvertInterfaceLuidToAlias(
+        &(*row).InterfaceLuid,
+        alias_buf.as_mut_ptr(),
+        alias_buf.len(),
+    ) == 0
+    {
+        let end = alias_buf.iter().position(|&c| c == 0).unwrap_or(alias_buf.len());
+        let alias = String::from_utf16_lossy(&alias_buf[..end]).to_lowercase();
+        if alias.contains("monovpn") || alias.contains("wintun") || alias.contains("loopback") {
+            return;
+        }
+    }
+    NETWORK_CHANGE_SEQ.fetch_add(1, Ordering::SeqCst);
+}
+
+pub struct NetworkRouteMonitor {
+    handle: HANDLE,
+}
+
+unsafe impl Send for NetworkRouteMonitor {}
+unsafe impl Sync for NetworkRouteMonitor {}
+
+impl NetworkRouteMonitor {
+    pub fn start() -> Option<Self> {
+        unsafe {
+            let mut handle: HANDLE = std::ptr::null_mut();
+            let err = NotifyRouteChange2(
+                AF_UNSPEC,
+                Some(route_change_cb),
+                std::ptr::null(),
+                0,
+                &mut handle,
+            );
+            if err != 0 || handle.is_null() {
+                append_app_log(&format!("NotifyRouteChange2 failed (err={})", err));
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+}
+
+impl Drop for NetworkRouteMonitor {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = CancelMibChangeNotify2(self.handle);
+            }
+        }
+    }
 }
 
 pub struct ChildJobObject {
@@ -405,7 +578,85 @@ pub fn relaunch_as_admin_with_args(args: &str) -> Result<(), String> {
 
 const INET_SETTINGS_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
+pub fn get_system_proxy_state() -> Option<(bool, String)> {
+    unsafe {
+        let key_w = to_wide(INET_SETTINGS_KEY);
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+
+        let val_enable_w = to_wide("ProxyEnable");
+        let mut enable_val: u32 = 0;
+        let mut dword_size: u32 = std::mem::size_of::<u32>() as u32;
+        let enabled = RegQueryValueExW(
+            hkey,
+            val_enable_w.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut enable_val as *mut u32 as *mut u8,
+            &mut dword_size,
+        ) == 0
+            && enable_val != 0;
+
+        let val_srv_w = to_wide("ProxyServer");
+        let mut size: u32 = 0;
+        let mut server = String::new();
+        if RegQueryValueExW(
+            hkey,
+            val_srv_w.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        ) == 0
+            && size > 0
+        {
+            let mut buf = vec![0u16; (size as usize / 2) + 1];
+            if RegQueryValueExW(
+                hkey,
+                val_srv_w.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut u8,
+                &mut size,
+            ) == 0
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                server = String::from_utf16_lossy(&buf[..end]);
+            }
+        }
+
+        RegCloseKey(hkey);
+        Some((enabled, server))
+    }
+}
+
+pub fn clear_stale_local_system_proxy(mixed_port: u16) {
+    if let Some((enabled, server)) = get_system_proxy_state() {
+        let trimmed = server.trim();
+        let expected = format!("127.0.0.1:{}", mixed_port);
+        if enabled && trimmed == expected {
+            append_app_log(&format!(
+                "Clearing stale local system proxy ({}) left from previous session",
+                trimmed
+            ));
+            if let Err(e) = set_system_proxy(false, "") {
+                append_app_log(&format!("Failed to clear stale system proxy: {}", e));
+            }
+        }
+    }
+}
+
 pub fn set_system_proxy(enable: bool, server_addr: &str) -> Result<(), String> {
+    let prev_local_srv = if !enable {
+        get_system_proxy_state()
+            .map(|(_, s)| s.trim().starts_with("127.0.0.1:"))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
     unsafe {
         let key_w = to_wide(INET_SETTINGS_KEY);
         let mut hkey = std::ptr::null_mut();
@@ -450,6 +701,18 @@ pub fn set_system_proxy(enable: bool, server_addr: &str) -> Result<(), String> {
                 REG_SZ,
                 ovr_w.as_ptr() as *const u8,
                 (ovr_w.len() * 2) as u32,
+            );
+        } else if prev_local_srv {
+            // Clear leftover 127.0.0.1:<port> ProxyServer so apps ignoring ProxyEnable don't stick
+            let val_srv_w = to_wide("ProxyServer");
+            let empty_w = to_wide("");
+            let _ = RegSetValueExW(
+                hkey,
+                val_srv_w.as_ptr(),
+                0,
+                REG_SZ,
+                empty_w.as_ptr() as *const u8,
+                (empty_w.len() * 2) as u32,
             );
         }
 
@@ -835,6 +1098,19 @@ unsafe extern "system" fn session_wnd_proc(
                 emergency_reset_system_proxy();
             }
             0
+        }
+        WM_POWERBROADCAST => {
+            let ev = wparam as u32;
+            if ev == PBT_APMSUSPEND {
+                append_app_log("System entering sleep/standby (PBT_APMSUSPEND)");
+            } else if ev == PBT_APMRESUMEAUTOMATIC
+                || ev == PBT_APMRESUMESUSPEND
+                || ev == PBT_APMRESUMECRITICAL
+            {
+                append_app_log(&format!("System resumed from sleep (PBT={})", ev));
+                POWER_RESUME_SEQ.fetch_add(1, Ordering::SeqCst);
+            }
+            1
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }

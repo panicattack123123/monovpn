@@ -1,6 +1,6 @@
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -17,14 +17,21 @@ use crate::model::{
     AppConfig, AppTrafficStat, ActiveConnection, ConnectionState, DomainTrafficStat,
     RoutingPreset, RuleAction, RuleTarget, ServerNode, TelemetrySnapshot, VpnMode,
 };
-use crate::parser::fetch_subscription;
+use crate::parser::{fetch_subscription, fetch_subscription_via_proxy};
 use crate::win_api::{
-    append_app_log, get_device_hwid, is_elevated, kill_stale_singbox, set_system_proxy,
-    ChildJobObject,
+    append_app_log, clear_stale_local_system_proxy, emergency_reset_system_proxy, flush_dns_cache,
+    get_device_hwid, graceful_stop_child, is_elevated, kill_stale_singbox, network_change_seq,
+    power_resume_seq, set_system_proxy, ChildJobObject, NetworkRouteMonitor,
 };
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const SINGBOX_RELEASE_URL: &str =
     "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip";
+// Official GitHub Release SHA-256 digest for sing-box-1.14.9-windows-amd64.zip.
+// Update together with SINGBOX_RELEASE_URL when bumping the sing-box version.
+const SINGBOX_RELEASE_SHA256: &str =
+    "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1";
 
 const RU_DOMAIN_SUFFIXES: &[&str] = &[
     ".ru",
@@ -91,6 +98,22 @@ const RU_DOMAIN_SUFFIXES: &[&str] = &[
     "domclick.ru",
     "boosty.to",
     "donationalerts.com",
+    // Major RU service CDN & API domains
+    "wbstatic.net",
+    "ozone.ru",
+    "vk-cdn.net",
+    "vkuser.net",
+    "mycdn.me",
+    "yandexcloud.net",
+    "sbercloud.ru",
+    "tinkoff.com",
+    "t-static.ru",
+    "alfacdn.net",
+    "avito.st",
+    "2gis.com",
+    "kinopoisk.net",
+    "okcdn.ru",
+    "rutubelist.ru",
 ];
 
 pub fn find_singbox_exe() -> Option<PathBuf> {
@@ -130,6 +153,119 @@ pub fn get_singbox_version() -> Option<String> {
     Some(first_line)
 }
 
+static TUN_STACK_CACHE: Mutex<Option<(PathBuf, Option<std::time::SystemTime>, bool)>> =
+    Mutex::new(None);
+
+fn singbox_uses_legacy_tun_stack() -> bool {
+    let Some(exe) = find_singbox_exe() else {
+        return true;
+    };
+    let mtime = std::fs::metadata(&exe).and_then(|m| m.modified()).ok();
+    if let Ok(cache) = TUN_STACK_CACHE.lock() {
+        if let Some((ref p, cached_m, legacy)) = *cache {
+            if p == &exe && cached_m == mtime {
+                return legacy;
+            }
+        }
+    }
+    let legacy = match get_singbox_version() {
+        Some(ver) => ver
+            .split_whitespace()
+            .find_map(|tok| {
+                let mut parts = tok.trim_start_matches('v').split('.');
+                let maj = parts.next()?.parse::<u32>().ok()?;
+                let min = parts.next()?.parse::<u32>().ok()?;
+                // sing-box 1.15+ deprecated `stack` in favor of sing-tun's native stack
+                Some(maj < 1 || (maj == 1 && min < 15))
+            })
+            .unwrap_or(true),
+        None => true,
+    };
+    if let Ok(mut cache) = TUN_STACK_CACHE.lock() {
+        *cache = Some((exe, mtime, legacy));
+    }
+    legacy
+}
+
+fn write_json_atomic(target: &PathBuf, content: &str) -> Result<(), String> {
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    let mut last_err = None;
+    for attempt in 0..4u64 {
+        match std::fs::rename(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "Не удалось атомарно сохранить файл".to_string()))
+}
+
+fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Не удалось открыть архив для проверки SHA-256: {}", e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Ошибка чтения архива при проверке SHA-256: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut actual_hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut actual_hex, "{:02x}", b);
+    }
+    let expected = expected_hex.trim();
+    if actual_hex.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Несовпадение SHA-256 архива sing-box (ожидалось {}, получено {})",
+            expected, actual_hex
+        ))
+    }
+}
+
+fn verify_or_remove_downloaded_archive(
+    path: &std::path::Path,
+    expected_hex: &str,
+) -> Result<(), String> {
+    match verify_file_sha256(path, expected_hex) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
+    }
+}
+
 pub fn download_singbox() -> Result<PathBuf, String> {
     let dir = AppConfig::data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -161,19 +297,129 @@ pub fn download_singbox() -> Result<PathBuf, String> {
         .unwrap_or_else(|| dir.join("sing-box.exe"));
 
     const MAX_CORE_ZIP_BYTES: u64 = 128 * 1024 * 1024;
-    let agent = crate::parser::build_http_agent(60)?;
-    let resp = agent
-        .get(SINGBOX_RELEASE_URL)
-        .set("User-Agent", concat!("monovpn/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| format!("Ошибка загрузки sing-box: {}", e))?;
+    // Per-operation connect/read timeouts (no global total timeout that aborts slow downloads)
+    let agent = crate::parser::build_download_agent(15, 30)?;
+    let mut downloaded: u64 = 0;
+    let mut expected_total: Option<u64> = None;
+    let mut last_err = String::new();
 
-    let mut reader = std::io::Read::take(resp.into_reader(), MAX_CORE_ZIP_BYTES + 1);
-    let mut file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-    let copied = std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
-    drop(file);
-    if copied > MAX_CORE_ZIP_BYTES {
-        return Err("Архив sing-box превышает лимит 128 МБ".to_string());
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(attempt as u64 * 2));
+        }
+        let mut req = agent
+            .get(SINGBOX_RELEASE_URL)
+            .set("User-Agent", concat!("monovpn/", env!("CARGO_PKG_VERSION")));
+        if downloaded > 0 {
+            req = req.set("Range", &format!("bytes={}-", downloaded));
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) => {
+                // Range invalid (e.g. partial file stale/complete on CDN); restart cleanly from byte 0
+                let _ = std::fs::remove_file(&zip_path);
+                downloaded = 0;
+                expected_total = None;
+                last_err = format!("Сброс докачки sing-box (HTTP 416, попытка {}/4)", attempt + 1);
+                append_app_log(&last_err);
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("Ошибка загрузки sing-box (попытка {}/4): {}", attempt + 1, e);
+                append_app_log(&last_err);
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        let cl = resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+
+        let append_mode = if status == 206 && downloaded > 0 {
+            if expected_total.is_none() {
+                expected_total = cl.map(|rem| downloaded.saturating_add(rem));
+            }
+            true
+        } else {
+            downloaded = 0;
+            expected_total = cl;
+            false
+        };
+
+        if let Some(tot) = expected_total {
+            if tot > MAX_CORE_ZIP_BYTES {
+                return Err("Архив sing-box превышает лимит 128 МБ".to_string());
+            }
+        }
+
+        let mut file_opts = std::fs::OpenOptions::new();
+        file_opts.create(true).write(true);
+        if append_mode {
+            file_opts.append(true);
+        } else {
+            file_opts.truncate(true);
+        }
+        let mut file = file_opts.open(&zip_path).map_err(|e| e.to_string())?;
+        let remaining_cap = MAX_CORE_ZIP_BYTES.saturating_sub(downloaded).saturating_add(1);
+        let mut reader = std::io::Read::take(resp.into_reader(), remaining_cap);
+        match std::io::copy(&mut reader, &mut file) {
+            Ok(n) => {
+                downloaded = downloaded.saturating_add(n);
+                let _ = file.sync_all();
+                drop(file);
+                if downloaded > MAX_CORE_ZIP_BYTES {
+                    return Err("Архив sing-box превышает лимит 128 МБ".to_string());
+                }
+                match expected_total {
+                    Some(tot) if downloaded < tot => {
+                        last_err = format!(
+                            "Архив sing-box загружен не полностью ({} из {} байт)",
+                            downloaded, tot
+                        );
+                        append_app_log(&last_err);
+                        continue;
+                    }
+                    _ if downloaded == 0 => {
+                        last_err = "Получен пустой ответ при загрузке sing-box".to_string();
+                        continue;
+                    }
+                    _ => match verify_or_remove_downloaded_archive(&zip_path, SINGBOX_RELEASE_SHA256) {
+                        Ok(()) => {
+                            last_err.clear();
+                            break;
+                        }
+                        Err(e) => {
+                            // Corrupted file deleted; reset Range state so next retry downloads cleanly
+                            downloaded = 0;
+                            expected_total = None;
+                            last_err = format!("{} (попытка {}/4)", e, attempt + 1);
+                            append_app_log(&last_err);
+                            continue;
+                        }
+                    },
+                }
+            }
+            Err(e) => {
+                let _ = file.sync_all();
+                drop(file);
+                // Keep bytes written so far on disk so next attempt can resume via Range
+                if let Ok(meta) = std::fs::metadata(&zip_path) {
+                    downloaded = meta.len();
+                }
+                last_err = format!(
+                    "Обрыв загрузки sing-box на {} байтах (попытка {}/4): {}",
+                    downloaded,
+                    attempt + 1,
+                    e
+                );
+                append_app_log(&last_err);
+            }
+        }
+    }
+
+    if !last_err.is_empty() {
+        return Err(last_err);
     }
 
     if extract_dir.exists() {
@@ -278,7 +524,12 @@ fn find_file_recursive(dir: &PathBuf, name: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn build_dns_server_json(tag: &str, spec: &str, detour: Option<&str>) -> Option<Value> {
+fn parse_dns_server_json(
+    tag: &str,
+    spec: &str,
+    detour: Option<&str>,
+    domain_resolver: Option<&str>,
+) -> Option<(Value, bool)> {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
@@ -286,6 +537,7 @@ pub fn build_dns_server_json(tag: &str, spec: &str, detour: Option<&str>) -> Opt
 
     let mut obj = Map::new();
     obj.insert("tag".into(), Value::String(tag.to_string()));
+    let host_str: String;
 
     if trimmed.contains("://") {
         let u = url::Url::parse(trimmed).ok()?;
@@ -298,6 +550,7 @@ pub fn build_dns_server_json(tag: &str, spec: &str, detour: Option<&str>) -> Opt
         if host.is_empty() {
             return None;
         }
+        host_str = host.clone();
         match scheme.as_str() {
             "udp" | "tcp" | "tls" => {
                 obj.insert("type".into(), Value::String(scheme));
@@ -320,11 +573,13 @@ pub fn build_dns_server_json(tag: &str, spec: &str, detour: Option<&str>) -> Opt
             _ => return None,
         }
     } else if let Ok(ip) = trimmed.trim_matches(['[', ']']).parse::<IpAddr>() {
+        host_str = ip.to_string();
         obj.insert("type".into(), Value::String("udp".into()));
-        obj.insert("server".into(), Value::String(ip.to_string()));
+        obj.insert("server".into(), Value::String(host_str.clone()));
     } else if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        host_str = sock.ip().to_string();
         obj.insert("type".into(), Value::String("udp".into()));
-        obj.insert("server".into(), Value::String(sock.ip().to_string()));
+        obj.insert("server".into(), Value::String(host_str.clone()));
         obj.insert("server_port".into(), Value::Number(sock.port().into()));
     } else if let Ok(u) = url::Url::parse(&format!("udp://{}", trimmed)) {
         let host = u
@@ -335,6 +590,7 @@ pub fn build_dns_server_json(tag: &str, spec: &str, detour: Option<&str>) -> Opt
         if host.is_empty() {
             return None;
         }
+        host_str = host.clone();
         obj.insert("type".into(), Value::String("udp".into()));
         obj.insert("server".into(), Value::String(host));
         if let Some(p) = u.port() {
@@ -344,14 +600,45 @@ pub fn build_dns_server_json(tag: &str, spec: &str, detour: Option<&str>) -> Opt
         return None;
     }
 
+    let is_domain = host_str.parse::<IpAddr>().is_err();
+    if is_domain {
+        if let Some(dr) = domain_resolver {
+            obj.insert("domain_resolver".into(), Value::String(dr.to_string()));
+        }
+    }
     if let Some(d) = detour {
         obj.insert("detour".into(), Value::String(d.to_string()));
     }
-    Some(Value::Object(obj))
+    Some((Value::Object(obj), is_domain))
 }
 
 pub fn is_valid_dns_spec(spec: &str) -> bool {
-    build_dns_server_json("test", spec, None).is_some()
+    parse_dns_server_json("test", spec, None, None).is_some()
+}
+
+fn escape_regex_literal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Builds a case-insensitive Go RE2 `process_path_regex` for Windows paths, because sing-box
+/// v1.14 `process_name` matching is case-sensitive against `QueryFullProcessImageName`.
+fn process_name_to_path_regex(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(['\\', '/']) {
+        format!("(?i)^{}$", escape_regex_literal(trimmed))
+    } else {
+        format!(r"(?i)(^|[\\/]){}$", escape_regex_literal(trimmed))
+    }
 }
 
 pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
@@ -360,7 +647,16 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
     let mut proxy_outbound = server.outbound_json.clone();
     if let Some(obj) = proxy_outbound.as_object_mut() {
         obj.insert("tag".into(), Value::String("proxy".into()));
+        // Keep long-lived tunnel connections alive across home router / CGNAT idle timeouts
+        obj.entry("tcp_keep_alive".to_string())
+            .or_insert_with(|| Value::String("30s".into()));
+        obj.entry("tcp_keep_alive_interval".to_string())
+            .or_insert_with(|| Value::String("10s".into()));
     }
+
+    let has_custom_private_proxy = settings.custom_rules.iter().any(|r| {
+        r.enabled && r.target == RuleTarget::IpCidr && r.action == RuleAction::Proxy
+    });
 
     // Inbounds
     let mut inbounds = vec![json!({
@@ -370,17 +666,39 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
         "listen_port": settings.mixed_port
     })];
     if settings.mode == VpnMode::Tun {
-        inbounds.push(json!({
-            "type": "tun",
-            "tag": "tun-in",
-            "interface_name": "monovpn-tun",
-            "address": ["172.19.0.1/30"],
-            "auto_route": true,
-            // strict_route: true on Windows installs WFP rules that block IPv6 loopback (::1),
-            // breaking local apps like Acer NitroSense.
-            "strict_route": false,
-            "stack": "mixed"
-        }));
+        // Always exclude loopback/link-local/multicast so local apps (including ::1 services)
+        // and LAN discovery never traverse Wintun; exclude RFC1918 unless user routes private CIDRs to Proxy.
+        let mut exclude_addrs = vec![
+            "127.0.0.0/8",
+            "::1/128",
+            "169.254.0.0/16",
+            "fe80::/10",
+            "224.0.0.0/4",
+            "ff00::/8",
+            "255.255.255.255/32",
+        ];
+        if !has_custom_private_proxy {
+            exclude_addrs.extend(["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]);
+        }
+
+        let mut tun_obj = Map::new();
+        tun_obj.insert("type".into(), Value::String("tun".into()));
+        tun_obj.insert("tag".into(), Value::String("tun-in".into()));
+        tun_obj.insert("interface_name".into(), Value::String("monovpn-tun".into()));
+        // Dual-stack TUN address prevents sing-tun strict_route from installing a blanket
+        // block-all-IPv6 WFP filter (which would block ::1 loopback), while stopping IPv6 bypass.
+        tun_obj.insert(
+            "address".into(),
+            json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"]),
+        );
+        tun_obj.insert("mtu".into(), Value::Number(1400u32.into()));
+        tun_obj.insert("auto_route".into(), Value::Bool(true));
+        tun_obj.insert("strict_route".into(), Value::Bool(settings.strict_route));
+        tun_obj.insert("route_exclude_address".into(), json!(exclude_addrs));
+        if singbox_uses_legacy_tun_stack() {
+            tun_obj.insert("stack".into(), Value::String("mixed".into()));
+        }
+        inbounds.push(Value::Object(tun_obj));
     }
 
     // DNS servers & rules (sing-box 1.14 schema)
@@ -396,6 +714,25 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
         if !rule.enabled || rule.value.trim().is_empty() {
             continue;
         }
+        let val = rule.value.trim();
+        if rule.action == RuleAction::Block {
+            match rule.target {
+                RuleTarget::DomainSuffix => dns_rules.push(json!({
+                    "domain_suffix": [val],
+                    "action": "reject"
+                })),
+                RuleTarget::DomainKeyword => dns_rules.push(json!({
+                    "domain_keyword": [val],
+                    "action": "reject"
+                })),
+                RuleTarget::ProcessName => dns_rules.push(json!({
+                    "process_path_regex": [process_name_to_path_regex(val)],
+                    "action": "reject"
+                })),
+                _ => {}
+            }
+            continue;
+        }
         let server_tag = match rule.action {
             RuleAction::Direct => "dns-direct",
             RuleAction::Proxy
@@ -408,7 +745,6 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
             }
             _ => continue,
         };
-        let val = rule.value.trim();
         match rule.target {
             RuleTarget::DomainSuffix => dns_rules.push(json!({
                 "domain_suffix": [val],
@@ -418,7 +754,11 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
                 "domain_keyword": [val],
                 "server": server_tag
             })),
-            _ => {}
+            RuleTarget::ProcessName => dns_rules.push(json!({
+                "process_path_regex": [process_name_to_path_regex(val)],
+                "server": server_tag
+            })),
+            RuleTarget::IpCidr => {}
         }
     }
 
@@ -433,7 +773,7 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
         }));
     }
 
-    // Route rules
+    // Route rules: sniff -> hijack-dns -> loopback direct -> app bypass -> custom rules -> private LAN -> RU -> final
     let mut bypass_procs = vec!["sing-box.exe".to_string(), "monovpn.exe".to_string()];
     if let Ok(cur) = std::env::current_exe() {
         if let Some(fname) = cur.file_name().and_then(|s| s.to_str()) {
@@ -445,7 +785,7 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
     let mut route_rules: Vec<Value> = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
-        json!({ "ip_is_private": true, "outbound": "direct" }),
+        json!({ "ip_cidr": ["127.0.0.0/8", "::1/128"], "outbound": "direct" }),
         json!({ "process_name": bypass_procs, "outbound": "direct" }),
     ];
 
@@ -463,7 +803,10 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
                 obj.insert("domain_keyword".into(), json!([val]));
             }
             RuleTarget::ProcessName => {
-                obj.insert("process_name".into(), json!([val]));
+                obj.insert(
+                    "process_path_regex".into(),
+                    json!([process_name_to_path_regex(val)]),
+                );
             }
             RuleTarget::IpCidr => {
                 if !is_valid_ip_cidr(val) {
@@ -486,6 +829,8 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
         route_rules.push(Value::Object(obj));
     }
 
+    route_rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
+
     if settings.routing_preset == RoutingPreset::BypassRuAndLan {
         let suffixes: Vec<Value> = RU_DOMAIN_SUFFIXES
             .iter()
@@ -502,36 +847,64 @@ pub fn build_singbox_config(config: &AppConfig, server: &ServerNode) -> Value {
         _ => "proxy",
     };
 
-    let dns_remote_obj = build_dns_server_json("dns-remote", &settings.remote_dns, Some("proxy"))
-        .unwrap_or_else(|| {
+    // sing-box 1.14 requires an explicit `domain_resolver` on any DNS server whose address is a domain name
+    let (dns_direct_obj, direct_is_domain) =
+        parse_dns_server_json("dns-direct", &settings.direct_dns, None, Some("dns-bootstrap"))
+            .unwrap_or_else(|| {
+                (
+                    json!({
+                        "tag": "dns-direct",
+                        "type": "udp",
+                        "server": "77.88.8.8"
+                    }),
+                    false,
+                )
+            });
+
+    let remote_resolver = if direct_is_domain {
+        "dns-bootstrap"
+    } else {
+        "dns-direct"
+    };
+    let (dns_remote_obj, _) = parse_dns_server_json(
+        "dns-remote",
+        &settings.remote_dns,
+        Some("proxy"),
+        Some(remote_resolver),
+    )
+    .unwrap_or_else(|| {
+        (
             json!({
                 "tag": "dns-remote",
-                "type": "udp",
+                "type": "tls",
                 "server": "1.1.1.1",
                 "detour": "proxy"
-            })
-        });
-    let dns_direct_obj = build_dns_server_json("dns-direct", &settings.direct_dns, None)
-        .unwrap_or_else(|| {
-            json!({
-                "tag": "dns-direct",
-                "type": "udp",
-                "server": "77.88.8.8"
-            })
-        });
+            }),
+            false,
+        )
+    });
+
+    let mut dns_servers = vec![dns_remote_obj, dns_direct_obj];
+    if direct_is_domain {
+        dns_servers.push(json!({
+            "tag": "dns-bootstrap",
+            "type": "udp",
+            "server": "77.88.8.8"
+        }));
+    }
 
     json!({
         "log": {
-            "level": "info",
+            "level": if settings.debug_log { "debug" } else { "info" },
             "timestamp": true
         },
         "dns": {
-            "servers": [
-                dns_remote_obj,
-                dns_direct_obj
-            ],
+            "servers": dns_servers,
             "rules": dns_rules,
-            "final": dns_final
+            "final": dns_final,
+            "strategy": "ipv4_only",
+            "reverse_mapping": true,
+            "timeout": "5s"
         },
         "inbounds": inbounds,
         "outbounds": [
@@ -578,7 +951,8 @@ pub fn check_singbox_config(config: &AppConfig, server: &ServerNode) -> Result<(
     let exe = find_singbox_exe().ok_or_else(|| "sing-box.exe не найден".to_string())?;
     let dir = AppConfig::data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let check_path = dir.join("check_config.json");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let check_path = dir.join(format!("check_config.{}.{}.json", std::process::id(), seq));
     let json_cfg = build_singbox_config(config, server);
     let raw = serde_json::to_string_pretty(&json_cfg).map_err(|e| e.to_string())?;
     std::fs::write(&check_path, raw).map_err(|e| e.to_string())?;
@@ -691,7 +1065,9 @@ impl VpnController {
     }
 
     pub fn send(&self, cmd: ControllerCmd) {
-        let _ = self.cmd_tx.send(cmd);
+        if self.cmd_tx.send(cmd).is_err() && !self.stop.load(Ordering::Relaxed) {
+            append_app_log("Controller command channel closed unexpectedly");
+        }
     }
 
     pub fn shutdown(&self) {
@@ -710,12 +1086,17 @@ impl VpnController {
 }
 
 fn push_log(telemetry: &Arc<Mutex<TelemetrySnapshot>>, line: String) {
-    if let Ok(mut t) = telemetry.lock() {
-        if t.logs.len() >= 300 {
-            t.logs.pop_front();
-        }
-        t.logs.push_back(line);
+    // Persist sing-box warnings/errors/fatals to monovpn.log for post-mortem diagnosis
+    if !line.starts_with("[monovpn]")
+        && (line.contains("FATAL") || line.contains("ERROR") || line.contains("WARN"))
+    {
+        append_app_log(&format!("sing-box: {}", line));
     }
+    let mut t = telemetry.lock().unwrap_or_else(|e| e.into_inner());
+    if t.logs.len() >= 300 {
+        t.logs.pop_front();
+    }
+    t.logs.push_back(line);
 }
 
 const MAX_TRACKED_DOMAINS: usize = 2000;
@@ -798,29 +1179,40 @@ fn kill_core(
 ) {
     delay_test_gen.fetch_add(1, Ordering::SeqCst);
     if let Some(mut core) = running.take() {
-        let _ = core.child.kill();
-        let _ = core.child.wait();
+        let clean = graceful_stop_child(&mut core.child, Duration::from_millis(2500));
+        if !clean {
+            append_app_log("sing-box stopped via forced kill");
+        }
         if core.mode == VpnMode::SystemProxy || proxy_was_set.load(Ordering::SeqCst) {
-            let _ = set_system_proxy(false, "");
+            if let Err(e) = set_system_proxy(false, "") {
+                append_app_log(&format!("Failed to disable system proxy on stop: {}", e));
+            }
             proxy_was_set.store(false, Ordering::SeqCst);
+        }
+        if core.mode == VpnMode::Tun {
+            flush_dns_cache();
         }
     }
     acc.reset();
-    if let Ok(mut t) = telemetry.lock() {
-        t.state = ConnectionState::Disconnected;
-        t.connected_since = None;
-        t.down_bps = 0;
-        t.up_bps = 0;
-        t.proxy_delay_ms = None;
-        t.proxy_delay_error = None;
-        t.proxy_delay_detail = None;
-        t.proxy_delay_testing = false;
-        t.active_connections.clear();
-        t.speed_history.clear();
-        for _ in 0..60 {
-            t.speed_history.push_back((0, 0));
-        }
+    let mut t = telemetry.lock().unwrap_or_else(|e| e.into_inner());
+    t.state = ConnectionState::Disconnected;
+    t.connected_since = None;
+    t.down_bps = 0;
+    t.up_bps = 0;
+    t.proxy_delay_ms = None;
+    t.proxy_delay_error = None;
+    t.proxy_delay_detail = None;
+    t.proxy_delay_testing = false;
+    t.active_connections.clear();
+    t.speed_history.clear();
+    for _ in 0..60 {
+        t.speed_history.push_back((0, 0));
     }
+}
+
+fn wait_for_clash_api_ready(clash_port: u16, agent: &ureq::Agent) -> bool {
+    let url = format!("http://127.0.0.1:{}/version", clash_port);
+    agent.get(&url).call().is_ok()
 }
 
 fn start_core(
@@ -892,26 +1284,34 @@ fn start_core(
     ctrl.notify_state_change();
 
     let dir = AppConfig::data_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        append_app_log(&format!("Failed to create runtime config dir: {}", e));
+    }
     let runtime_path = AppConfig::runtime_config_file();
     let sb_json = build_singbox_config(&cfg, &server);
     match serde_json::to_string_pretty(&sb_json) {
         Ok(s) => {
-            if let Err(e) = std::fs::write(&runtime_path, s) {
-                if let Ok(mut t) = ctrl.telemetry.lock() {
-                    t.state = ConnectionState::Error(format!("Ошибка записи конфига: {}", e));
-                }
+            if let Err(e) = write_json_atomic(&runtime_path, &s) {
+                append_app_log(&format!("Failed to write runtime_config.json: {}", e));
+                let mut t = ctrl.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                t.state = ConnectionState::Error(format!("Ошибка записи конфига: {}", e));
+                drop(t);
                 ctrl.notify_state_change();
                 return;
             }
         }
         Err(e) => {
-            if let Ok(mut t) = ctrl.telemetry.lock() {
-                t.state = ConnectionState::Error(format!("Ошибка JSON: {}", e));
-            }
+            let mut t = ctrl.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            t.state = ConnectionState::Error(format!("Ошибка JSON: {}", e));
+            drop(t);
             ctrl.notify_state_change();
             return;
         }
+    }
+
+    // Clear any leftover local SystemProxy registry entry before starting TUN mode
+    if cfg.settings.mode == VpnMode::Tun {
+        clear_stale_local_system_proxy(cfg.settings.mixed_port);
     }
 
     push_log(
@@ -940,8 +1340,8 @@ fn start_core(
     }
 
     append_app_log(&format!(
-        "Starting sing-box: {} ({:?})",
-        server.name, cfg.settings.mode
+        "Starting sing-box: {} ({:?}, strict_route={}, preset={:?})",
+        server.name, cfg.settings.mode, cfg.settings.strict_route, cfg.settings.routing_preset
     ));
 
     let mut cmd = Command::new(&exe);
@@ -976,11 +1376,14 @@ fn start_core(
                 })
             });
 
-            // Wait briefly in slices to catch immediate startup crashes or shutdown signals
-            for _ in 0..9 {
+            // Wait up to 2.5s for Clash API readiness while watching for immediate startup crashes
+            let probe_agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_millis(250))
+                .build();
+            let mut api_ready = false;
+            for tick in 0..50 {
                 if ctrl.stop.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    graceful_stop_child(&mut child, Duration::from_millis(1500));
                     return;
                 }
                 match child.try_wait() {
@@ -1005,22 +1408,32 @@ fn start_core(
                                     .cloned()
                             })
                             .unwrap_or_else(|| format!("Код выхода {}", status));
-                        append_app_log(&format!("sing-box exited early: {}", last_err));
-                        if let Ok(mut t) = ctrl.telemetry.lock() {
-                            t.state = ConnectionState::Error(last_err);
-                        }
+                        append_app_log(&format!("sing-box exited early ({}): {}", status, last_err));
+                        let mut t = ctrl.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                        t.state = ConnectionState::Error(last_err);
+                        drop(t);
                         ctrl.notify_state_change();
                         return;
                     }
                     Ok(None) => {}
                     Err(_) => {}
                 }
+                if tick >= 3 && tick % 2 == 1 && wait_for_clash_api_ready(cfg.settings.clash_api_port, &probe_agent) {
+                    api_ready = true;
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
 
+            if !api_ready {
+                append_app_log(&format!(
+                    "sing-box Clash API (127.0.0.1:{}) did not respond within 2.5s; continuing with watchdog",
+                    cfg.settings.clash_api_port
+                ));
+            }
+
             if ctrl.stop.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
+                graceful_stop_child(&mut child, Duration::from_millis(1500));
                 return;
             }
 
@@ -1028,8 +1441,18 @@ fn start_core(
                 let addr = format!("127.0.0.1:{}", cfg.settings.mixed_port);
                 match set_system_proxy(true, &addr) {
                     Ok(()) => ctrl.proxy_was_set.store(true, Ordering::SeqCst),
-                    Err(e) => push_log(&ctrl.telemetry, format!("[monovpn] Proxy warning: {}", e)),
+                    Err(e) => {
+                        append_app_log(&format!("Failed to enable system proxy: {}", e));
+                        graceful_stop_child(&mut child, Duration::from_millis(1500));
+                        let mut t = ctrl.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                        t.state = ConnectionState::Error(format!("Ошибка системного прокси: {}", e));
+                        drop(t);
+                        ctrl.notify_state_change();
+                        return;
+                    }
                 }
+            } else {
+                flush_dns_cache();
             }
 
             *running = Some(RunningCore {
@@ -1321,7 +1744,37 @@ fn refresh_subscriptions(ctrl: &Arc<VpnController>, target_sub_id: Option<String
             if c.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let res = fetch_subscription(&url, send_hwid, &device, Some(sub_id.clone()));
+            let mut res = fetch_subscription(&url, send_hwid, &device, Some(sub_id.clone()));
+            // If direct fetch failed while VPN is active (e.g. provider domain blocked by ISP),
+            // fall back through our local mixed proxy inbound.
+            if res.is_err() {
+                let proxy_fallback = {
+                    let is_conn = c
+                        .telemetry
+                        .lock()
+                        .map(|t| matches!(t.state, ConnectionState::Connected))
+                        .unwrap_or(false);
+                    if is_conn {
+                        c.config
+                            .lock()
+                            .ok()
+                            .map(|cfg| format!("http://127.0.0.1:{}", cfg.settings.mixed_port))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(purl) = proxy_fallback {
+                    if let Ok(via_proxy) = fetch_subscription_via_proxy(
+                        &url,
+                        send_hwid,
+                        &device,
+                        Some(sub_id.clone()),
+                        Some(&purl),
+                    ) {
+                        res = Ok(via_proxy);
+                    }
+                }
+            }
             if let Ok(mut cfg) = c.config.lock() {
                 // Ignore refresh results if the user deleted this subscription while fetch was in flight
                 if !cfg.subscriptions.iter().any(|s| s.id == sub_id) {
@@ -1479,6 +1932,7 @@ fn check_proxy_delay(ctrl: &Arc<VpnController>, clash_port: u16, gen: u64) {
                 }
             }
             let detail = "Clash API вернул ответ без поля delay".to_string();
+            append_app_log(&format!("Proxy delay test failed: {}", detail));
             push_log(
                 &ctrl.telemetry,
                 format!("[monovpn] VPN-тест не удался: {}", detail),
@@ -1497,6 +1951,7 @@ fn check_proxy_delay(ctrl: &Arc<VpnController>, clash_port: u16, gen: u64) {
                 return;
             }
             let (short, detail) = format_proxy_delay_error(&e);
+            append_app_log(&format!("Proxy delay test failed ({}): {}", short, detail));
             push_log(
                 &ctrl.telemetry,
                 format!("[monovpn] VPN-тест не удался ({}): {}", short, detail),
@@ -1600,16 +2055,53 @@ fn run_ping_tests(ctrl: &Arc<VpnController>, target_id: Option<String>) {
 }
 
 fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
+    // Ensure any unexpected panic in the controller thread cleans up system proxy and surfaces Error in UI
+    struct WorkerPanicGuard {
+        ctrl: Arc<VpnController>,
+    }
+    impl Drop for WorkerPanicGuard {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                emergency_reset_system_proxy();
+                append_app_log("CRITICAL: VpnController worker_loop panicked");
+                let mut t = self
+                    .ctrl
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                t.state = ConnectionState::Error("Внутренняя ошибка контроллера VPN".to_string());
+                t.connected_since = None;
+                drop(t);
+                self.ctrl.worker_done.store(true, Ordering::SeqCst);
+                self.ctrl.notify_state_change();
+            }
+        }
+    }
+    let _panic_guard = WorkerPanicGuard { ctrl: ctrl.clone() };
+    let _net_monitor = NetworkRouteMonitor::start();
+
     let mut running: Option<RunningCore> = None;
     let mut acc = TrafficAccumulator::default();
     let clash_agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(800))
         .build();
+    let watchdog_agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(1500))
+        .build();
     let mut deferred_cmds: VecDeque<ControllerCmd> = VecDeque::new();
     let mut last_poll = Instant::now() - Duration::from_secs(2);
     let mut last_sub_check = Instant::now();
     let mut connected_at: Option<Instant> = None;
+    let mut last_start_at: Option<Instant> = None;
+    let mut want_connected = false;
     let mut consecutive_restarts: u32 = 0;
+    let mut consecutive_clash_failures: u32 = 0;
+    let mut last_power_seq = power_resume_seq();
+    let mut last_net_seq = network_change_seq();
+    let mut pending_net_reconnect: Option<(Instant, &'static str)> = None;
+    let mut net_retry_count: u32 = 0;
+
+    const BACKOFF_SECS: [u64; 6] = [3, 6, 12, 25, 45, 60];
 
     while !ctrl.stop.load(Ordering::Relaxed) {
         // Drain channel into deferred_cmds first so redundant Connect/Reconnect bursts coalesce
@@ -1633,12 +2125,23 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
             }
             match cmd {
                 ControllerCmd::Connect => {
+                    want_connected = true;
                     consecutive_restarts = 0;
+                    consecutive_clash_failures = 0;
+                    pending_net_reconnect = None;
                     start_core(&ctrl, &mut running, &mut acc);
-                    connected_at = running.as_ref().map(|_| Instant::now());
+                    let now = Instant::now();
+                    last_start_at = Some(now);
+                    connected_at = running.as_ref().map(|_| now);
+                    if running.is_none() {
+                        want_connected = false;
+                    }
                 }
                 ControllerCmd::Disconnect => {
+                    want_connected = false;
                     consecutive_restarts = 0;
+                    consecutive_clash_failures = 0;
+                    pending_net_reconnect = None;
                     connected_at = None;
                     kill_core(
                         &mut running,
@@ -1651,10 +2154,18 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
                     ctrl.notify_state_change();
                 }
                 ControllerCmd::Reconnect => {
-                    if running.is_some() {
+                    if running.is_some() || want_connected {
+                        want_connected = true;
                         consecutive_restarts = 0;
+                        consecutive_clash_failures = 0;
+                        pending_net_reconnect = None;
                         start_core(&ctrl, &mut running, &mut acc);
-                        connected_at = running.as_ref().map(|_| Instant::now());
+                        let now = Instant::now();
+                        last_start_at = Some(now);
+                        connected_at = running.as_ref().map(|_| now);
+                        if running.is_none() {
+                            want_connected = false;
+                        }
                     }
                 }
                 ControllerCmd::RefreshSubscription(sub_id) => {
@@ -1754,6 +2265,61 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
             }
         }
 
+        // React to Windows sleep/wake (WM_POWERBROADCAST) and physical default-route changes (NotifyRouteChange2)
+        let cur_power = power_resume_seq();
+        if cur_power != last_power_seq {
+            last_power_seq = cur_power;
+            if want_connected {
+                net_retry_count = 0;
+                consecutive_clash_failures = 0;
+                pending_net_reconnect =
+                    Some((Instant::now() + Duration::from_millis(2500), "выход из сна"));
+            }
+        }
+        let cur_net = network_change_seq();
+        if cur_net != last_net_seq {
+            last_net_seq = cur_net;
+            let outside_startup_grace = last_start_at
+                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .unwrap_or(true);
+            if want_connected && outside_startup_grace {
+                net_retry_count = 0;
+                consecutive_clash_failures = 0;
+                pending_net_reconnect =
+                    Some((Instant::now() + Duration::from_millis(2500), "смена сети"));
+            }
+        }
+        if let Some((due_at, reason)) = pending_net_reconnect {
+            if Instant::now() >= due_at {
+                pending_net_reconnect = None;
+                if want_connected && !ctrl.stop.load(Ordering::Relaxed) {
+                    let msg = format!(
+                        "[monovpn] Обнаружено событие ({}): переподключение ядра...",
+                        reason
+                    );
+                    append_app_log(&msg);
+                    push_log(&ctrl.telemetry, msg);
+                    consecutive_restarts = 0;
+                    consecutive_clash_failures = 0;
+                    start_core(&ctrl, &mut running, &mut acc);
+                    let now = Instant::now();
+                    last_start_at = Some(now);
+                    connected_at = running.as_ref().map(|_| now);
+                    if running.is_some() {
+                        net_retry_count = 0;
+                    } else if net_retry_count < 3 {
+                        // Wi-Fi/DHCP may still be coming up after sleep; retry transiently
+                        net_retry_count += 1;
+                        let delay = 5u64 * (1u64 << (net_retry_count - 1));
+                        pending_net_reconnect = Some((
+                            Instant::now() + Duration::from_secs(delay),
+                            "повтор после смены сети",
+                        ));
+                    }
+                }
+            }
+        }
+
         // Reset auto-reconnect counter once connection stays healthy for 30s
         if let Some(t0) = connected_at {
             if t0.elapsed() >= Duration::from_secs(30) {
@@ -1761,28 +2327,35 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
             }
         }
 
-        // Check if child exited unexpectedly
+        // Check if child exited unexpectedly (with exponential backoff up to 60s, cancellable via Disconnect)
         if let Some(ref mut core) = running {
             if let Ok(Some(status)) = core.child.try_wait() {
                 let mode = core.mode;
                 running = None;
                 connected_at = None;
+                consecutive_clash_failures = 0;
                 ctrl.delay_test_gen.fetch_add(1, Ordering::SeqCst);
                 acc.reset();
                 if mode == VpnMode::SystemProxy || ctrl.proxy_was_set.load(Ordering::SeqCst) {
-                    let _ = set_system_proxy(false, "");
+                    if let Err(e) = set_system_proxy(false, "") {
+                        append_app_log(&format!("Failed to reset system proxy after crash: {}", e));
+                    }
                     ctrl.proxy_was_set.store(false, Ordering::SeqCst);
                 }
+                if mode == VpnMode::Tun {
+                    flush_dns_cache();
+                }
 
-                if consecutive_restarts < 3 && !ctrl.stop.load(Ordering::Relaxed) {
-                    consecutive_restarts += 1;
-                    push_log(
-                        &ctrl.telemetry,
-                        format!(
-                            "[monovpn] Неожиданное завершение ядра ({}), переподключение через 3с ({}/3)...",
-                            status, consecutive_restarts
-                        ),
+                if want_connected && !ctrl.stop.load(Ordering::Relaxed) {
+                    let delay_secs =
+                        BACKOFF_SECS[(consecutive_restarts as usize).min(BACKOFF_SECS.len() - 1)];
+                    consecutive_restarts = consecutive_restarts.saturating_add(1);
+                    let log_msg = format!(
+                        "[monovpn] Неожиданное завершение ядра ({}), переподключение через {}с (попытка {})...",
+                        status, delay_secs, consecutive_restarts
                     );
+                    append_app_log(&log_msg);
+                    push_log(&ctrl.telemetry, log_msg);
                     if let Ok(mut t) = ctrl.telemetry.lock() {
                         t.state = ConnectionState::Connecting;
                         t.connected_since = None;
@@ -1797,7 +2370,7 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
                     ctrl.notify_state_change();
 
                     let mut reconnect_cancelled = false;
-                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let deadline = Instant::now() + Duration::from_secs(delay_secs);
                     while Instant::now() < deadline && !ctrl.stop.load(Ordering::Relaxed) {
                         let rem = deadline
                             .saturating_duration_since(Instant::now())
@@ -1805,6 +2378,7 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
                         match cmd_rx.recv_timeout(rem) {
                             Ok(ControllerCmd::Disconnect) => {
                                 reconnect_cancelled = true;
+                                want_connected = false;
                                 consecutive_restarts = 0;
                                 if let Ok(mut t) = ctrl.telemetry.lock() {
                                     t.state = ConnectionState::Disconnected;
@@ -1838,30 +2412,33 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
                         }
                     }
 
-                    if !reconnect_cancelled && !ctrl.stop.load(Ordering::Relaxed) {
+                    if !reconnect_cancelled && want_connected && !ctrl.stop.load(Ordering::Relaxed) {
                         start_core(&ctrl, &mut running, &mut acc);
-                        connected_at = running.as_ref().map(|_| Instant::now());
+                        let now = Instant::now();
+                        last_start_at = Some(now);
+                        connected_at = running.as_ref().map(|_| now);
                     }
                 } else {
-                    if let Ok(mut t) = ctrl.telemetry.lock() {
-                        let msg = t
-                            .logs
-                            .iter()
-                            .rev()
-                            .find(|l| !l.starts_with("[monovpn]"))
-                            .or_else(|| t.logs.back())
-                            .cloned()
-                            .unwrap_or_else(|| format!("sing-box завершился ({})", status));
-                        t.state = ConnectionState::Error(msg);
-                        t.connected_since = None;
-                        t.down_bps = 0;
-                        t.up_bps = 0;
-                        t.proxy_delay_ms = None;
-                        t.proxy_delay_error = None;
-                        t.proxy_delay_detail = None;
-                        t.proxy_delay_testing = false;
-                        t.active_connections.clear();
-                    }
+                    let mut t = ctrl.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                    let msg = t
+                        .logs
+                        .iter()
+                        .rev()
+                        .find(|l| !l.starts_with("[monovpn]"))
+                        .or_else(|| t.logs.back())
+                        .cloned()
+                        .unwrap_or_else(|| format!("sing-box завершился ({})", status));
+                    append_app_log(&format!("sing-box stopped with error: {}", msg));
+                    t.state = ConnectionState::Error(msg);
+                    t.connected_since = None;
+                    t.down_bps = 0;
+                    t.up_bps = 0;
+                    t.proxy_delay_ms = None;
+                    t.proxy_delay_error = None;
+                    t.proxy_delay_detail = None;
+                    t.proxy_delay_testing = false;
+                    t.active_connections.clear();
+                    drop(t);
                     ctrl.notify_state_change();
                 }
             }
@@ -1891,11 +2468,54 @@ fn worker_loop(ctrl: Arc<VpnController>, cmd_rx: Receiver<ControllerCmd>) {
             }
         }
 
-        // Poll Clash API every 1s while connected
-        if last_poll.elapsed() >= Duration::from_secs(1) {
+        // Watchdog (lightweight GET /version, 1.5s timeout, 8 failures) + telemetry polling every 1s.
+        // Skipped while a sleep/network debounce reconnect is pending so wake-up doesn't race.
+        const WATCHDOG_FAILURE_THRESHOLD: u32 = 8;
+        if pending_net_reconnect.is_none() && last_poll.elapsed() >= Duration::from_secs(1) {
             last_poll = Instant::now();
-            if let Some(ref core) = running {
-                poll_clash_api(&ctrl, &clash_agent, core.clash_port, &mut acc);
+            if let Some(clash_port) = running.as_ref().map(|c| c.clash_port) {
+                if wait_for_clash_api_ready(clash_port, &watchdog_agent) {
+                    consecutive_clash_failures = 0;
+                    poll_clash_api(&ctrl, &clash_agent, clash_port, &mut acc);
+                } else {
+                    consecutive_clash_failures = consecutive_clash_failures.saturating_add(1);
+                    if consecutive_clash_failures == 4 {
+                        append_app_log(&format!(
+                            "Clash API /version (127.0.0.1:{}) unresponsive ({} checks)",
+                            clash_port, consecutive_clash_failures
+                        ));
+                    } else if consecutive_clash_failures >= WATCHDOG_FAILURE_THRESHOLD
+                        && want_connected
+                    {
+                        // Re-check child exit before restarting as hung: if sing-box exited during
+                        // the probe, fall back to the standard crash-backoff branch (logs exit code).
+                        let exited = running
+                            .as_mut()
+                            .and_then(|c| c.child.try_wait().ok().flatten())
+                            .is_some();
+                        if exited {
+                            consecutive_clash_failures = 0;
+                            continue;
+                        }
+                        let msg = format!(
+                            "[monovpn] Ядро sing-box не отвечает на Clash API /version ({} проверок подряд), перезапуск...",
+                            consecutive_clash_failures
+                        );
+                        append_app_log(&msg);
+                        push_log(&ctrl.telemetry, msg);
+                        consecutive_clash_failures = 0;
+                        start_core(&ctrl, &mut running, &mut acc);
+                        let now = Instant::now();
+                        last_start_at = Some(now);
+                        connected_at = running.as_ref().map(|_| now);
+                        if running.is_none() {
+                            pending_net_reconnect = Some((
+                                Instant::now() + Duration::from_secs(5),
+                                "повтор после зависания Clash API",
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -2032,13 +2652,31 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.settings.mode = VpnMode::SystemProxy;
-        cfg.settings.remote_dns = "https://1.1.1.1/dns-query".to_string();
-        cfg.settings.direct_dns = "77.88.8.8:53".to_string();
+        // Domain-based DoH/DoT DNS servers must attach domain_resolver & dns-bootstrap in sing-box 1.14
+        cfg.settings.remote_dns = "https://dns.google/dns-query".to_string();
+        cfg.settings.direct_dns = "tls://dns.quad9.net".to_string();
+        cfg.settings.custom_rules.push(RoutingRule {
+            id: "r_proc".into(),
+            enabled: true,
+            target: RuleTarget::ProcessName,
+            value: "Discord.exe".into(),
+            action: RuleAction::Proxy,
+        });
+        cfg.settings.custom_rules.push(RoutingRule {
+            id: "r_priv".into(),
+            enabled: true,
+            target: RuleTarget::IpCidr,
+            value: "10.8.0.0/24".into(),
+            action: RuleAction::Proxy,
+        });
 
         let tmp_dir = std::env::temp_dir();
         for (idx, uri) in uris.iter().enumerate() {
             let srv = parse_uri(uri, None).unwrap();
             let sb = build_singbox_config(&cfg, &srv);
+            assert_eq!(sb["dns"]["strategy"], "ipv4_only");
+            assert_eq!(sb["dns"]["reverse_mapping"], true);
+            assert_eq!(sb["dns"]["timeout"], "5s");
             let path = tmp_dir.join(format!("monovpn_proto_test_{}.json", idx));
             std::fs::write(&path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
             let out = Command::new(&exe)
@@ -2055,6 +2693,177 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn test_graceful_stop_singbox_process() {
+        let exe = find_singbox_exe().expect("sing-box.exe must exist");
+        let srv = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls#GracefulTest",
+            None,
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.settings.mode = VpnMode::SystemProxy;
+        cfg.settings.mixed_port = 29080;
+        cfg.settings.clash_api_port = 29090;
+        let sb = build_singbox_config(&cfg, &srv);
+        let cfg_path = std::env::temp_dir().join("monovpn_graceful_test.json");
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
+
+        let mut child = Command::new(&exe)
+            .args(["run", "-c"])
+            .arg(&cfg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn sing-box");
+
+        std::thread::sleep(Duration::from_millis(300));
+        let _clean = graceful_stop_child(&mut child, Duration::from_millis(2000));
+        let _ = std::fs::remove_file(&cfg_path);
+        assert!(
+            matches!(child.try_wait(), Ok(Some(_))),
+            "sing-box child must be fully exited after graceful_stop_child"
+        );
+        // Confirm repeated try_wait() still yields Ok(Some(_)) (relied on by watchdog fallback)
+        assert!(matches!(child.try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn test_process_name_regex_escaping_and_singbox_check() {
+        assert_eq!(
+            process_name_to_path_regex("telegram.exe"),
+            r"(?i)(^|[\\/])telegram\.exe$"
+        );
+        assert_eq!(
+            process_name_to_path_regex("Discord.exe"),
+            r"(?i)(^|[\\/])Discord\.exe$"
+        );
+        assert_eq!(
+            process_name_to_path_regex("my+app(1)[v2].exe"),
+            r"(?i)(^|[\\/])my\+app\(1\)\[v2\]\.exe$"
+        );
+        assert_eq!(
+            process_name_to_path_regex(r"C:\Program Files (x86)\App\foo.exe"),
+            r"(?i)^C:\\Program Files \(x86\)\\App\\foo\.exe$"
+        );
+
+        let exe = find_singbox_exe().expect("sing-box.exe must exist for schema test");
+        let srv = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls#ProcRegexTest",
+            None,
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.settings.mode = VpnMode::Tun;
+        cfg.settings.routing_preset = RoutingPreset::BypassRuAndLan;
+        cfg.settings.custom_rules = vec![
+            RoutingRule {
+                id: "p1".into(),
+                enabled: true,
+                target: RuleTarget::ProcessName,
+                value: "telegram.exe".into(),
+                action: RuleAction::Proxy,
+            },
+            RoutingRule {
+                id: "p2".into(),
+                enabled: true,
+                target: RuleTarget::ProcessName,
+                value: "Discord.exe".into(),
+                action: RuleAction::Direct,
+            },
+            RoutingRule {
+                id: "p3".into(),
+                enabled: true,
+                target: RuleTarget::ProcessName,
+                value: "tracker+v1.exe".into(),
+                action: RuleAction::Block,
+            },
+        ];
+
+        let sb = build_singbox_config(&cfg, &srv);
+        let dns_rules = sb["dns"]["rules"].as_array().unwrap();
+        let route_rules = sb["route"]["rules"].as_array().unwrap();
+
+        for expected in [
+            r"(?i)(^|[\\/])telegram\.exe$",
+            r"(?i)(^|[\\/])Discord\.exe$",
+            r"(?i)(^|[\\/])tracker\+v1\.exe$",
+        ] {
+            assert!(
+                dns_rules.iter().any(|r| {
+                    r["process_path_regex"]
+                        .as_array()
+                        .map(|a| a.iter().any(|v| v == expected))
+                        .unwrap_or(false)
+                }),
+                "dns.rules missing process_path_regex {}",
+                expected
+            );
+            assert!(
+                route_rules.iter().any(|r| {
+                    r["process_path_regex"]
+                        .as_array()
+                        .map(|a| a.iter().any(|v| v == expected))
+                        .unwrap_or(false)
+                }),
+                "route.rules missing process_path_regex {}",
+                expected
+            );
+        }
+
+        let path = std::env::temp_dir().join("monovpn_proc_regex_test.json");
+        std::fs::write(&path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
+        let out = Command::new(&exe)
+            .args(["check", "-c"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "sing-box check failed for process_path_regex: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn test_verify_or_remove_downloaded_archive_sha256() {
+        assert_eq!(SINGBOX_RELEASE_SHA256.len(), 64);
+        assert!(SINGBOX_RELEASE_SHA256
+            .chars()
+            .all(|c| c.is_ascii_hexdigit()));
+
+        let path = std::env::temp_dir().join(format!(
+            "monovpn_sha256_test_{}.zip",
+            std::process::id()
+        ));
+        // SHA-256("monovpn-sha256-test")
+        let payload = b"monovpn-sha256-test";
+        std::fs::write(&path, payload).unwrap();
+
+        use sha2::{Digest, Sha256};
+        let mut expected = String::with_capacity(64);
+        for b in Sha256::digest(payload) {
+            use std::fmt::Write as _;
+            let _ = write!(&mut expected, "{:02x}", b);
+        }
+
+        // Valid SHA-256 (case-insensitive) succeeds and preserves file
+        assert!(verify_or_remove_downloaded_archive(&path, &expected.to_uppercase()).is_ok());
+        assert!(path.exists());
+
+        // Mismatching SHA-256 returns error and deletes corrupted file from disk
+        let wrong = "0".repeat(64);
+        let err = verify_or_remove_downloaded_archive(&path, &wrong).unwrap_err();
+        assert!(err.contains("SHA-256"), "unexpected error: {}", err);
+        assert!(
+            !path.exists(),
+            "corrupted archive must be removed on SHA-256 mismatch"
+        );
     }
 
     #[test]

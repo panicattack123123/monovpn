@@ -6,7 +6,7 @@ use mono_core::theme::{
     clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
     BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use mono_core::updater::{open_url, UpdaterHandle};
+use mono_core::updater::UpdaterHandle;
 use mono_core::widgets::{update_badge_interactive, update_modal_overlay};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::IpAddr;
@@ -179,7 +179,7 @@ impl MonovpnApp {
                 RoutingPreset::BypassRuAndLan,
                 "2080".into(),
                 "19090".into(),
-                "1.1.1.1".into(),
+                "tls://1.1.1.1".into(),
                 "77.88.8.8".into(),
                 true,
             ));
@@ -2677,8 +2677,10 @@ impl MonovpnApp {
             } else {
                 let mut toggle_id: Option<String> = None;
                 let mut delete_id: Option<String> = None;
+                let mut move_req: Option<(usize, isize)> = None;
+                let total_rules = cfg.settings.custom_rules.len();
 
-                for rule in &cfg.settings.custom_rules {
+                for (idx, rule) in cfg.settings.custom_rules.iter().enumerate() {
                     Frame::none()
                         .fill(BG_SURFACE)
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -2691,7 +2693,7 @@ impl MonovpnApp {
                                     toggle_id = Some(rule.id.clone());
                                 }
                                 badge_pill(ui, rule.target.label());
-                                let val_max_w = (ui.available_width() - 105.0).max(90.0);
+                                let val_max_w = (ui.available_width() - 155.0).max(90.0);
                                 truncated_label_capped(
                                     ui,
                                     &rule.value,
@@ -2710,11 +2712,47 @@ impl MonovpnApp {
                                     if small_pill_btn(ui, "×", false).clicked() {
                                         delete_id = Some(rule.id.clone());
                                     }
+                                    if idx + 1 < total_rules
+                                        && small_pill_btn(ui, "↓", false)
+                                            .on_hover_text("Опустить ниже по приоритету")
+                                            .clicked()
+                                    {
+                                        move_req = Some((idx, 1));
+                                    }
+                                    if idx > 0
+                                        && small_pill_btn(ui, "↑", false)
+                                            .on_hover_text("Поднять выше по приоритету")
+                                            .clicked()
+                                    {
+                                        move_req = Some((idx, -1));
+                                    }
                                     badge_pill(ui, rule.action.label());
                                 });
                             });
                         });
                     ui.add_space(5.0);
+                }
+
+                if let Some((idx, delta)) = move_req {
+                    let mut moved = false;
+                    if let Ok(mut c) = self.ctrl.config.lock() {
+                        let target = (idx as isize + delta) as usize;
+                        if idx < c.settings.custom_rules.len()
+                            && target < c.settings.custom_rules.len()
+                        {
+                            c.settings.custom_rules.swap(idx, target);
+                            c.save();
+                            moved = true;
+                        }
+                    }
+                    if moved
+                        && matches!(
+                            tel.state,
+                            ConnectionState::Connected | ConnectionState::Connecting
+                        )
+                    {
+                        self.ctrl.send(ControllerCmd::Reconnect);
+                    }
                 }
 
                 if let Some(id) = toggle_id {
@@ -2921,6 +2959,55 @@ impl MonovpnApp {
                     );
                     ui.end_row();
                 });
+
+            ui.add_space(8.0);
+            let mut reconnect_for_tun_opt = false;
+            if let Ok(mut cfg) = self.ctrl.config.lock() {
+                if ui
+                    .checkbox(
+                        &mut cfg.settings.strict_route,
+                        RichText::new("Строгий TUN-маршрут (защита от утечки DNS Windows SMHNR)")
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .on_hover_text(
+                        "Блокирует утечку UDP/53 на физические адаптеры. Отключите при конфликте с VirtualBox или локальными службами.",
+                    )
+                    .changed()
+                {
+                    cfg.save();
+                    reconnect_for_tun_opt = true;
+                }
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut cfg.settings.debug_log,
+                        RichText::new("Подробные debug-логи ядра sing-box (для диагностики роутинга)")
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .changed()
+                {
+                    cfg.save();
+                    reconnect_for_tun_opt = true;
+                }
+            }
+            if reconnect_for_tun_opt {
+                let is_active = self
+                    .ctrl
+                    .telemetry
+                    .lock()
+                    .map(|t| {
+                        matches!(
+                            t.state,
+                            ConnectionState::Connected | ConnectionState::Connecting
+                        )
+                    })
+                    .unwrap_or(false);
+                if is_active {
+                    self.ctrl.send(ControllerCmd::Reconnect);
+                }
+            }
 
             ui.add_space(10.0);
 

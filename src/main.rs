@@ -13,8 +13,8 @@ use singbox::{ControllerCmd, VpnController};
 use std::sync::Arc;
 use ui::MonovpnApp;
 use win_api::{
-    append_app_log, emergency_reset_system_proxy, is_elevated, relaunch_as_admin,
-    SingleInstanceGuard,
+    append_app_log, clear_stale_local_system_proxy, emergency_reset_system_proxy, is_elevated,
+    kill_stale_singbox, relaunch_as_admin, SingleInstanceGuard,
 };
 
 fn main() -> eframe::Result<()> {
@@ -58,6 +58,12 @@ fn main() -> eframe::Result<()> {
             None => return Ok(()),
         };
     }
+
+    // Ensure no orphaned sing-box.exe from a previous crash survives, then clear any stale
+    // local system proxy pointing at our own mixed_port (regardless of configured VpnMode).
+    let runtime_path = AppConfig::runtime_config_file();
+    kill_stale_singbox(singbox::find_singbox_exe().as_deref(), &runtime_path);
+    clear_stale_local_system_proxy(cfg.settings.mixed_port);
 
     let should_auto_connect = cfg.settings.auto_connect && cfg.selected_server().is_some();
     let should_auto_ping = !cfg.servers.is_empty() && cfg.servers.iter().all(|s| s.ping_ms.is_none());

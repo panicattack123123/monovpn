@@ -181,6 +181,10 @@ pub struct AppSettings {
     pub routing_preset: RoutingPreset,
     pub custom_rules: Vec<RoutingRule>,
     pub hotkey_enabled: bool,
+    #[serde(default = "default_true")]
+    pub strict_route: bool,
+    #[serde(default)]
+    pub debug_log: bool,
 }
 
 impl Default for AppSettings {
@@ -190,11 +194,13 @@ impl Default for AppSettings {
             auto_connect: true,
             mixed_port: 2080,
             clash_api_port: 19090,
-            remote_dns: "1.1.1.1".to_string(),
+            remote_dns: "tls://1.1.1.1".to_string(),
             direct_dns: "77.88.8.8".to_string(),
             routing_preset: RoutingPreset::BypassRuAndLan,
             custom_rules: Vec::new(),
             hotkey_enabled: true,
+            strict_route: true,
+            debug_log: false,
         }
     }
 }
@@ -537,7 +543,14 @@ pub fn normalize_and_validate_rule(target: RuleTarget, input: &str) -> Result<St
             if let Some((host_part, _)) = s.split_once(':') {
                 s = host_part.to_string();
             }
-            let s = s.trim_end_matches('.').trim().to_string();
+            let mut s = s.trim_end_matches('.').trim().to_string();
+            // Strip leading dot for multi-label domains (e.g. ".youtube.com" -> "youtube.com")
+            // so sing-box domain_suffix matches both apex and subdomains; keep TLD suffixes like ".ru".
+            if let Some(without_dot) = s.strip_prefix('.') {
+                if without_dot.contains('.') {
+                    s = without_dot.to_string();
+                }
+            }
             if s.is_empty() || s == "." || s.chars().any(char::is_whitespace) {
                 return Err("Некорректный домен (пример: youtube.com или .ru)".to_string());
             }
@@ -609,6 +622,10 @@ mod tests {
         assert_eq!(
             normalize_and_validate_rule(RuleTarget::DomainSuffix, " .RU ").unwrap(),
             ".ru"
+        );
+        assert_eq!(
+            normalize_and_validate_rule(RuleTarget::DomainSuffix, ".youtube.com").unwrap(),
+            "youtube.com"
         );
         assert!(normalize_and_validate_rule(RuleTarget::DomainSuffix, "bad domain.com").is_err());
         assert!(normalize_and_validate_rule(RuleTarget::DomainSuffix, ".").is_err());

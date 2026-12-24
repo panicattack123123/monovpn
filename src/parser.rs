@@ -770,6 +770,9 @@ pub fn parse_subscription_body(
                         let mut clone_ob = ob.clone();
                         if let Some(obj) = clone_ob.as_object_mut() {
                             obj.insert("tag".into(), Value::String("proxy".into()));
+                            // Strip external config references that would fail validation in monovpn's runtime config
+                            obj.remove("detour");
+                            obj.remove("domain_resolver");
                         }
                         nodes.push(ServerNode {
                             id: new_uid(&tag),
@@ -893,12 +896,31 @@ fn parse_userinfo(raw: &str) -> (Option<u64>, Option<u64>, Option<u64>, Option<i
     (upload, download, total, expire)
 }
 
-pub fn build_http_agent(timeout_secs: u64) -> Result<ureq::Agent, String> {
+pub fn build_http_agent_with_proxy(
+    timeout_secs: u64,
+    proxy_url: Option<&str>,
+) -> Result<ureq::Agent, String> {
+    let tls = std::sync::Arc::new(
+        native_tls::TlsConnector::new().map_err(|e| format!("TLS init error: {}", e))?,
+    );
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_secs))
+        .tls_connector(tls);
+    if let Some(purl) = proxy_url {
+        let proxy = ureq::Proxy::new(purl).map_err(|e| format!("Proxy config error: {}", e))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
+}
+
+pub fn build_download_agent(connect_secs: u64, read_secs: u64) -> Result<ureq::Agent, String> {
     let tls = std::sync::Arc::new(
         native_tls::TlsConnector::new().map_err(|e| format!("TLS init error: {}", e))?,
     );
     Ok(ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(timeout_secs))
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(read_secs))
+        .timeout_write(Duration::from_secs(15))
         .tls_connector(tls)
         .build())
 }
@@ -909,7 +931,17 @@ pub fn fetch_subscription(
     device: &DeviceIdentity,
     subscription_id: Option<String>,
 ) -> Result<SubscriptionFetchResult, String> {
-    let agent = build_http_agent(12)?;
+    fetch_subscription_via_proxy(url, send_hwid, device, subscription_id, None)
+}
+
+pub fn fetch_subscription_via_proxy(
+    url: &str,
+    send_hwid: bool,
+    device: &DeviceIdentity,
+    subscription_id: Option<String>,
+    proxy_url: Option<&str>,
+) -> Result<SubscriptionFetchResult, String> {
+    let agent = build_http_agent_with_proxy(12, proxy_url)?;
 
     let mut req = agent
         .get(url.trim())
@@ -1151,11 +1183,19 @@ mod tests {
         let wg_json = r#"{"outbounds":[{"type":"wireguard","tag":"wg","server":"1.2.3.4","server_port":51820}]}"#;
         let (wg_nodes, _) = parse_subscription_body(wg_json, None);
         assert!(wg_nodes.is_empty());
+
+        // Raw sing-box JSON strips external detour & domain_resolver tags
+        let raw_vless = r#"{"outbounds":[{"type":"vless","tag":"n1","server":"1.2.3.4","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555","detour":"warp","domain_resolver":"custom-dns"}]}"#;
+        let (raw_nodes, _) = parse_subscription_body(raw_vless, None);
+        assert_eq!(raw_nodes.len(), 1);
+        assert!(raw_nodes[0].outbound_json.get("detour").is_none());
+        assert!(raw_nodes[0].outbound_json.get("domain_resolver").is_none());
     }
 
     #[test]
     fn test_build_http_agent_has_tls() {
-        let agent = build_http_agent(5).expect("TLS agent should build");
+        let agent = build_http_agent_with_proxy(5, None).expect("TLS agent should build");
+        let _dl = build_download_agent(5, 10).expect("Download TLS agent should build");
         // Verify HTTPS scheme is recognized (even if offline or blocked, must not fail with 'no TLS backend is configured')
         let err_or_ok = agent.get("https://127.0.0.1:1").call();
         if let Err(e) = err_or_ok {
