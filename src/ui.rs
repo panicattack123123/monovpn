@@ -1228,7 +1228,17 @@ impl MonovpnApp {
                 .rounding(Rounding::same(8.0))
                 .min_size(Vec2::new(148.0, 44.0));
 
-                if ui.add(conn_btn).clicked() {
+                // horizontal_top uses cross_align=Min, which pushes egui::Button labels to the top;
+                // wrap the button in a centered layout so its label stays vertically & horizontally centered.
+                let clicked = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(148.0, 44.0),
+                        Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| ui.add(conn_btn),
+                    )
+                    .inner
+                    .clicked();
+                if clicked {
                     self.toggle_connect();
                 }
 
