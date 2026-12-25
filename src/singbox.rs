@@ -1,11 +1,10 @@
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -19,9 +18,11 @@ use crate::model::{
 };
 use crate::parser::{fetch_subscription, fetch_subscription_via_proxy};
 use crate::win_api::{
-    append_app_log, clear_stale_local_system_proxy, emergency_reset_system_proxy, flush_dns_cache,
+    append_app_log, clear_stale_local_system_proxy, create_eof_stdin_stdio,
+    emergency_reset_system_proxy, fallback_working_dir, flush_dns_cache, format_spawn_diagnostics,
     get_device_hwid, graceful_stop_child, is_elevated, kill_stale_singbox, network_change_seq,
-    power_resume_seq, set_system_proxy, ChildJobObject, NetworkRouteMonitor,
+    new_hidden_command, nul_device_openable, output_hidden_command, power_resume_seq,
+    set_system_proxy, ChildJobObject, NetworkRouteMonitor,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -140,11 +141,10 @@ pub fn find_singbox_exe() -> Option<PathBuf> {
 
 pub fn get_singbox_version() -> Option<String> {
     let exe = find_singbox_exe()?;
-    let out = Command::new(exe)
-        .arg("version")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+    let out = output_hidden_command(&exe, |cmd| {
+        cmd.arg("version");
+    })
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -187,36 +187,8 @@ fn singbox_uses_legacy_tun_stack() -> bool {
     legacy
 }
 
-fn write_json_atomic(target: &PathBuf, content: &str) -> Result<(), String> {
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
-    let written = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    let mut last_err = None;
-    for attempt in 0..4u64 {
-        match std::fs::rename(&tmp, target) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(Duration::from_millis(15 * (attempt + 1)));
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    Err(last_err
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| "Не удалось атомарно сохранить файл".to_string()))
+fn write_json_atomic(target: &Path, content: &str) -> Result<(), String> {
+    mono_core::win::atomic_write(target, content.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> Result<(), String> {
@@ -432,11 +404,10 @@ pub fn download_singbox() -> Result<PathBuf, String> {
         "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
         zip_escaped, extract_escaped
     );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &ps_cmd])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = output_hidden_command("powershell.exe", |cmd| {
+        cmd.args(["-NoProfile", "-Command", &ps_cmd]);
+    })
+    .map_err(|e| e.to_string())?;
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -957,12 +928,10 @@ pub fn check_singbox_config(config: &AppConfig, server: &ServerNode) -> Result<(
     let raw = serde_json::to_string_pretty(&json_cfg).map_err(|e| e.to_string())?;
     std::fs::write(&check_path, raw).map_err(|e| e.to_string())?;
 
-    let out = Command::new(exe)
-        .args(["check", "-c"])
-        .arg(&check_path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = output_hidden_command(&exe, |cmd| {
+        cmd.args(["check", "-c"]).arg(&check_path);
+    })
+    .map_err(|e| e.to_string())?;
 
     let _ = std::fs::remove_file(&check_path);
 
@@ -1215,6 +1184,125 @@ fn wait_for_clash_api_ready(clash_port: u16, agent: &ureq::Agent) -> bool {
     agent.get(&url).call().is_ok()
 }
 
+/// Spawns `sing-box.exe run -c <runtime_path>` with explicit stdio (`stdin=null`, `stdout=piped`,
+/// `stderr=piped`), `CREATE_NO_WINDOW`, validated `current_dir`, structured error diagnostics, and
+/// a single controlled anonymous-pipe stdin fallback if Windows returns `ERROR_INVALID_HANDLE` (6).
+fn spawn_singbox_process(exe: &Path, runtime_path: &Path) -> Result<Child, String> {
+    if !exe.is_file() {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "sing-box.exe отсутствует по указанному пути",
+        );
+        append_app_log(&format_spawn_diagnostics(
+            "validate_paths",
+            &err,
+            false,
+            exe.parent().map(|d| d.is_dir()).unwrap_or(false),
+            CREATE_NO_WINDOW,
+            "stdin=null,stdout=piped,stderr=piped",
+        ));
+        return Err(format!("Не удалось запустить sing-box (validate_paths): {}", err));
+    }
+    if !runtime_path.is_file() {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "runtime_config.json не найден",
+        );
+        append_app_log(&format_spawn_diagnostics(
+            "validate_paths",
+            &err,
+            true,
+            exe.parent().map(|d| d.is_dir()).unwrap_or(false),
+            CREATE_NO_WINDOW,
+            "stdin=null,stdout=piped,stderr=piped",
+        ));
+        return Err(format!("Не удалось запустить sing-box (validate_paths): {}", err));
+    }
+
+    let work_dir = fallback_working_dir(exe.parent());
+    let work_dir_exists = work_dir.as_ref().map(|d| d.is_dir()).unwrap_or(false);
+
+    let mut cmd = new_hidden_command(exe);
+    cmd.args(["run", "-c"])
+        .arg(runtime_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ref wd) = work_dir {
+        cmd.current_dir(wd);
+    }
+
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        Err(e) => {
+            append_app_log(&format_spawn_diagnostics(
+                "spawn",
+                &e,
+                exe.is_file(),
+                work_dir_exists,
+                CREATE_NO_WINDOW,
+                "stdin=null,stdout=piped,stderr=piped",
+            ));
+
+            if e.raw_os_error() == Some(6) {
+                if let Err(nul_err) = nul_device_openable() {
+                    append_app_log(&format!(
+                        "sing-box launch stage=open_nul failed: \\\\.\\NUL os_err={}",
+                        nul_err
+                    ));
+                }
+                match create_eof_stdin_stdio() {
+                    Ok(eof_stdin) => {
+                        let mut fb = new_hidden_command(exe);
+                        fb.args(["run", "-c"])
+                            .arg(runtime_path)
+                            .stdin(eof_stdin)
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::piped());
+                        if let Some(ref wd) = work_dir {
+                            fb.current_dir(wd);
+                        }
+                        match fb.spawn() {
+                            Ok(child) => {
+                                append_app_log(
+                                    "sing-box spawn recovered via anonymous-pipe stdin fallback after os error 6",
+                                );
+                                return Ok(child);
+                            }
+                            Err(e2) => {
+                                append_app_log(&format_spawn_diagnostics(
+                                    "spawn_pipe_fallback",
+                                    &e2,
+                                    exe.is_file(),
+                                    work_dir_exists,
+                                    CREATE_NO_WINDOW,
+                                    "stdin=anon_pipe_eof,stdout=piped,stderr=piped",
+                                ));
+                                return Err(format!(
+                                    "Не удалось запустить sing-box (spawn_pipe_fallback): {}",
+                                    e2
+                                ));
+                            }
+                        }
+                    }
+                    Err(pipe_err) => {
+                        append_app_log(&format_spawn_diagnostics(
+                            "open_nul",
+                            &pipe_err,
+                            exe.is_file(),
+                            work_dir_exists,
+                            CREATE_NO_WINDOW,
+                            "stdin=anon_pipe_eof,stdout=piped,stderr=piped",
+                        ));
+                        return Err(format!("Не удалось запустить sing-box (open_nul): {}", e));
+                    }
+                }
+            }
+
+            Err(format!("Не удалось запустить sing-box: {}", e))
+        }
+    }
+}
+
 fn start_core(
     ctrl: &Arc<VpnController>,
     running: &mut Option<RunningCore>,
@@ -1344,18 +1432,11 @@ fn start_core(
         server.name, cfg.settings.mode, cfg.settings.strict_route, cfg.settings.routing_preset
     ));
 
-    let mut cmd = Command::new(&exe);
-    cmd.args(["run", "-c"])
-        .arg(&runtime_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
-
-    match cmd.spawn() {
+    match spawn_singbox_process(&exe, &runtime_path) {
         Ok(mut child) => {
             let job = ChildJobObject::new();
             if let Some(ref j) = job {
-                j.assign(child.as_raw_handle() as isize);
+                let _ = j.assign(child.as_raw_handle() as isize);
             }
             let stdout_handle = child.stdout.take().map(|stdout| {
                 let tel = ctrl.telemetry.clone();
@@ -1492,9 +1573,9 @@ fn start_core(
                 check_proxy_delay(&c_delay, clash_port, gen);
             });
         }
-        Err(e) => {
+        Err(msg) => {
             if let Ok(mut t) = ctrl.telemetry.lock() {
-                t.state = ConnectionState::Error(format!("Не удалось запустить sing-box: {}", e));
+                t.state = ConnectionState::Error(msg);
             }
             ctrl.notify_state_change();
         }
@@ -2613,11 +2694,10 @@ mod tests {
                 let path = tmp_dir.join(format!("monovpn_test_cfg_{}_{}.json", i, j));
                 std::fs::write(&path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
 
-                let out = Command::new(&exe)
-                    .args(["check", "-c"])
-                    .arg(&path)
-                    .output()
-                    .unwrap();
+                let out = output_hidden_command(&exe, |cmd| {
+                    cmd.args(["check", "-c"]).arg(&path);
+                })
+                .unwrap();
                 let _ = std::fs::remove_file(&path);
                 assert!(
                     out.status.success(),
@@ -2679,11 +2759,10 @@ mod tests {
             assert_eq!(sb["dns"]["timeout"], "5s");
             let path = tmp_dir.join(format!("monovpn_proto_test_{}.json", idx));
             std::fs::write(&path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
-            let out = Command::new(&exe)
-                .args(["check", "-c"])
-                .arg(&path)
-                .output()
-                .unwrap();
+            let out = output_hidden_command(&exe, |cmd| {
+                cmd.args(["check", "-c"]).arg(&path);
+            })
+            .unwrap();
             let _ = std::fs::remove_file(&path);
             assert!(
                 out.status.success(),
@@ -2711,14 +2790,7 @@ mod tests {
         let cfg_path = std::env::temp_dir().join("monovpn_graceful_test.json");
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
 
-        let mut child = Command::new(&exe)
-            .args(["run", "-c"])
-            .arg(&cfg_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .expect("spawn sing-box");
+        let mut child = spawn_singbox_process(&exe, &cfg_path).expect("spawn sing-box");
 
         std::thread::sleep(Duration::from_millis(300));
         let _clean = graceful_stop_child(&mut child, Duration::from_millis(2000));
@@ -2816,11 +2888,10 @@ mod tests {
 
         let path = std::env::temp_dir().join("monovpn_proc_regex_test.json");
         std::fs::write(&path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
-        let out = Command::new(&exe)
-            .args(["check", "-c"])
-            .arg(&path)
-            .output()
-            .unwrap();
+        let out = output_hidden_command(&exe, |cmd| {
+            cmd.args(["check", "-c"]).arg(&path);
+        })
+        .unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(
             out.status.success(),
@@ -2864,6 +2935,264 @@ mod tests {
             !path.exists(),
             "corrupted archive must be removed on SHA-256 mismatch"
         );
+    }
+
+    #[test]
+    fn test_missing_current_dir_fallback_and_eof_pipe_stdin() {
+        let fb = fallback_working_dir(Some(Path::new(r"Z:\__monovpn_nonexistent_dir_99999__")));
+        assert!(
+            fb.as_ref().map(|d| d.is_dir()).unwrap_or(false),
+            "fallback_working_dir must return an existing directory: {:?}",
+            fb
+        );
+        assert!(nul_device_openable().is_ok(), r"\\.\NUL should be openable");
+
+        let exe = find_singbox_exe().expect("sing-box.exe must exist");
+        let eof_stdin = create_eof_stdin_stdio().expect("create_eof_stdin_stdio must succeed");
+        let out = new_hidden_command(&exe)
+            .arg("version")
+            .stdin(eof_stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn with anonymous-pipe EOF stdin must succeed");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("sing-box"));
+    }
+
+    #[test]
+    fn test_five_consecutive_spawn_and_graceful_stop_cycles() {
+        let exe = find_singbox_exe().expect("sing-box.exe must exist");
+        let srv = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls#CycleTest",
+            None,
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.settings.mode = VpnMode::SystemProxy;
+        cfg.settings.mixed_port = 29180;
+        cfg.settings.clash_api_port = 29190;
+        let sb = build_singbox_config(&cfg, &srv);
+        let cfg_path = std::env::temp_dir().join(format!(
+            "monovpn_5cycle_test_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
+
+        for cycle in 0..5u32 {
+            let mut child = spawn_singbox_process(&exe, &cfg_path)
+                .unwrap_or_else(|e| panic!("cycle {} spawn failed: {}", cycle, e));
+            let job = ChildJobObject::new().expect("ChildJobObject::new must succeed");
+            job.assign(child.as_raw_handle() as isize)
+                .unwrap_or_else(|err| panic!("cycle {} job.assign failed: err={}", cycle, err));
+
+            let out_h = child.stdout.take().map(|s| {
+                std::thread::spawn(move || {
+                    for _ in BufReader::new(s).lines().map_while(Result::ok) {}
+                })
+            });
+            let err_h = child.stderr.take().map(|s| {
+                std::thread::spawn(move || {
+                    for _ in BufReader::new(s).lines().map_while(Result::ok) {}
+                })
+            });
+
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(
+                matches!(child.try_wait(), Ok(None)),
+                "cycle {}: sing-box exited prematurely",
+                cycle
+            );
+
+            let _clean = graceful_stop_child(&mut child, Duration::from_millis(2500));
+            assert!(
+                matches!(child.try_wait(), Ok(Some(_))),
+                "cycle {}: sing-box must be exited after graceful_stop_child",
+                cycle
+            );
+            if let Some(h) = out_h {
+                let _ = h.join();
+            }
+            if let Some(h) = err_h {
+                let _ = h.join();
+            }
+            drop(job);
+        }
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_corrupt_std_child_probe() {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+
+        // 1. Under the inherited corrupted STARTF_USESTDHANDLES from CreateProcessW, verify
+        //    both get_singbox_version() and spawn_singbox_process() succeed without os error 6.
+        let ver = get_singbox_version().expect("get_singbox_version failed with corrupted handles");
+        assert!(ver.contains("sing-box"), "unexpected version: {}", ver);
+
+        let exe = find_singbox_exe().expect("sing-box.exe must exist");
+        let srv = parse_uri(
+            "vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls#CorruptStdTest",
+            None,
+        )
+        .unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.settings.mode = VpnMode::SystemProxy;
+        cfg.settings.mixed_port = 29280;
+        cfg.settings.clash_api_port = 29290;
+        let sb = build_singbox_config(&cfg, &srv);
+        let cfg_path = std::env::temp_dir().join(format!(
+            "monovpn_corrupt_std_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&sb).unwrap()).unwrap();
+
+        let mut child = spawn_singbox_process(&exe, &cfg_path)
+            .expect("spawn_singbox_process failed under corrupted STARTF_USESTDHANDLES");
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = graceful_stop_child(&mut child, Duration::from_millis(2000));
+
+        // 2. Also corrupt ALL THREE process std handles in-place with a closed pipe handle and
+        //    verify spawn_singbox_process() still succeeds without ERROR_INVALID_HANDLE (6).
+        unsafe {
+            let orig_in = GetStdHandle(STD_INPUT_HANDLE);
+            let orig_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let orig_err = GetStdHandle(STD_ERROR_HANDLE);
+
+            let mut r_h: HANDLE = std::ptr::null_mut();
+            let mut w_h: HANDLE = std::ptr::null_mut();
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: std::ptr::null_mut(),
+                bInheritHandle: 0,
+            };
+            assert_ne!(CreatePipe(&mut r_h, &mut w_h, &sa, 0), 0);
+            CloseHandle(r_h);
+            CloseHandle(w_h);
+
+            SetStdHandle(STD_INPUT_HANDLE, r_h);
+            SetStdHandle(STD_OUTPUT_HANDLE, r_h);
+            SetStdHandle(STD_ERROR_HANDLE, r_h);
+
+            let res_ver = get_singbox_version();
+            let res_spawn = spawn_singbox_process(&exe, &cfg_path);
+
+            SetStdHandle(STD_INPUT_HANDLE, orig_in);
+            SetStdHandle(STD_OUTPUT_HANDLE, orig_out);
+            SetStdHandle(STD_ERROR_HANDLE, orig_err);
+
+            assert!(
+                res_ver.as_deref().map(|s| s.contains("sing-box")).unwrap_or(false),
+                "get_singbox_version failed with closed STD_*_HANDLE: {:?}",
+                res_ver
+            );
+            let mut child2 = res_spawn
+                .expect("spawn_singbox_process failed with closed STD_*_HANDLE");
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = graceful_stop_child(&mut child2, Duration::from_millis(2000));
+        }
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn test_spawn_succeeds_with_corrupted_parent_std_handles() {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+        use windows_sys::Win32::System::Threading::{
+            CreateProcessW, GetExitCodeProcess, WaitForSingleObject, PROCESS_INFORMATION,
+            STARTF_USESTDHANDLES, STARTUPINFOW,
+        };
+
+        let cur_exe = std::env::current_exe().expect("current_exe");
+        let cmd_str = format!(
+            "\"{}\" --ignored --exact singbox::tests::test_corrupt_std_child_probe",
+            cur_exe.display()
+        );
+
+        let closed_handle: HANDLE = unsafe {
+            let mut r_h: HANDLE = std::ptr::null_mut();
+            let mut w_h: HANDLE = std::ptr::null_mut();
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: std::ptr::null_mut(),
+                bInheritHandle: 0,
+            };
+            assert_ne!(CreatePipe(&mut r_h, &mut w_h, &sa, 0), 0);
+            CloseHandle(r_h);
+            CloseHandle(w_h);
+            r_h
+        };
+
+        let cases: [(&str, HANDLE, HANDLE, HANDLE); 3] = [
+            ("all_null", std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()),
+            (
+                "all_invalid_handle_value",
+                INVALID_HANDLE_VALUE,
+                INVALID_HANDLE_VALUE,
+                INVALID_HANDLE_VALUE,
+            ),
+            (
+                "closed_stdin_null_out_invalid_err",
+                closed_handle,
+                std::ptr::null_mut(),
+                INVALID_HANDLE_VALUE,
+            ),
+        ];
+
+        for (label, h_in, h_out, h_err) in cases {
+            let mut cmd_w: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let mut si: STARTUPINFOW = std::mem::zeroed();
+                si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdInput = h_in;
+                si.hStdOutput = h_out;
+                si.hStdError = h_err;
+
+                let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+                let ok = CreateProcessW(
+                    std::ptr::null(),
+                    cmd_w.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    CREATE_NO_WINDOW,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si,
+                    &mut pi,
+                );
+                assert_ne!(ok, 0, "CreateProcessW failed for case {}", label);
+
+                let wait_res = WaitForSingleObject(pi.hProcess, 20_000);
+                let mut exit_code: u32 = u32::MAX;
+                GetExitCodeProcess(pi.hProcess, &mut exit_code);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+
+                assert_eq!(
+                    wait_res, WAIT_OBJECT_0,
+                    "child test timed out for case {}",
+                    label
+                );
+                assert_eq!(
+                    exit_code, 0,
+                    "child test failed (exit_code={}) for corrupted std handles case {}",
+                    exit_code, label
+                );
+            }
+        }
     }
 
     #[test]

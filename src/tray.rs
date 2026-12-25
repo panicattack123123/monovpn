@@ -6,7 +6,9 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::model::{RoutingPreset, VpnMode};
-use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, wake_hidden_hwnd};
+use crate::win_api::{
+    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible, wake_hidden_hwnd,
+};
 
 pub enum TrayAction {
     ShowWindow,
@@ -42,7 +44,7 @@ impl AppTray {
         initial_routing: RoutingPreset,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_open = MenuItem::new("Открыть monovpn", true, None);
+        let item_open = MenuItem::new("Открыть mono.vpn", true, None);
         let item_connect = MenuItem::new("Подключить", true, None);
         let item_reconnect = MenuItem::new("Переподключить", true, None);
         let item_mode = MenuItem::new(format!("Режим: {}", initial_mode.label()), true, None);
@@ -72,14 +74,25 @@ impl AppTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
-        let rgba_off = include_bytes!("../assets/icon_32.rgba").to_vec();
-        let icon_disconnected = Icon::from_rgba(rgba_off, 32, 32).map_err(|e| e.to_string())?;
-        let rgba_on = include_bytes!("../assets/icon_connected_32.rgba").to_vec();
-        let icon_connected = Icon::from_rgba(rgba_on, 32, 32).map_err(|e| e.to_string())?;
+        let (rgba_off, rgba_on, dim) = if get_system_dpi() <= 96 {
+            (
+                include_bytes!("../assets/icon_16.rgba").to_vec(),
+                include_bytes!("../assets/icon_connected_16.rgba").to_vec(),
+                16u32,
+            )
+        } else {
+            (
+                include_bytes!("../assets/icon_32.rgba").to_vec(),
+                include_bytes!("../assets/icon_connected_32.rgba").to_vec(),
+                32u32,
+            )
+        };
+        let icon_disconnected = Icon::from_rgba(rgba_off, dim, dim).map_err(|e| e.to_string())?;
+        let icon_connected = Icon::from_rgba(rgba_on, dim, dim).map_err(|e| e.to_string())?;
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("monovpn · Отключено")
+            .with_tooltip("mono.vpn · Отключено")
             .with_icon(icon_disconnected.clone())
             .build()
             .map_err(|e| e.to_string())?;
@@ -175,7 +188,7 @@ impl AppTray {
             last_active: false,
             last_mode: initial_mode,
             last_routing: initial_routing,
-            last_tooltip: "monovpn · Отключено".to_string(),
+            last_tooltip: "mono.vpn · Отключено".to_string(),
         })
     }
 

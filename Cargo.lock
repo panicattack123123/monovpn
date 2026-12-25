@@ -1627,10 +1627,11 @@ dependencies = [
 
 [[package]]
 name = "mono-core"
-version = "0.2.0"
-source = "git+https://github.com/panicattack123123/mono-core.git#fe2d39f6abd092761328349f6db596e345d5bd9b"
+version = "0.3.0"
+source = "git+https://github.com/panicattack123123/mono-core.git#5e8d7ae8b38e5f26318a44c7c25f498dd469f013"
 dependencies = [
  "egui",
+ "serde",
  "serde_json",
  "sha2",
  "windows-sys 0.59.0",

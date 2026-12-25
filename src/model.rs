@@ -1,10 +1,9 @@
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 static UID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -292,55 +291,14 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        let dir = Self::data_dir();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            crate::win_api::append_app_log(&format!("Failed to create config dir: {}", e));
-            return;
-        }
         let target = Self::config_file();
-        let seq = UID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!("config.{}.{}.tmp", std::process::id(), seq));
         match serde_json::to_string_pretty(self) {
             Ok(json) => {
-                let written = (|| -> std::io::Result<()> {
-                    let mut f = std::fs::File::create(&tmp)?;
-                    f.write_all(json.as_bytes())?;
-                    f.sync_all()?;
-                    Ok(())
-                })();
-                match written {
-                    Ok(()) => {
-                        let mut last_err = None;
-                        let mut renamed = false;
-                        for attempt in 0..6u64 {
-                            match std::fs::rename(&tmp, &target) {
-                                Ok(()) => {
-                                    renamed = true;
-                                    break;
-                                }
-                                Err(e) => {
-                                    last_err = Some(e);
-                                    std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
-                                }
-                            }
-                        }
-                        if !renamed {
-                            if let Some(e) = last_err {
-                                crate::win_api::append_app_log(&format!(
-                                    "Failed to atomically save config.json: {}",
-                                    e
-                                ));
-                            }
-                            let _ = std::fs::remove_file(&tmp);
-                        }
-                    }
-                    Err(e) => {
-                        crate::win_api::append_app_log(&format!(
-                            "Failed to write temp config file: {}",
-                            e
-                        ));
-                        let _ = std::fs::remove_file(&tmp);
-                    }
+                if let Err(e) = mono_core::win::atomic_write(&target, json.as_bytes()) {
+                    crate::win_api::append_app_log(&format!(
+                        "Failed to atomically save config.json: {}",
+                        e
+                    ));
                 }
             }
             Err(e) => {

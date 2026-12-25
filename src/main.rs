@@ -18,6 +18,17 @@ use win_api::{
 };
 
 fn main() -> eframe::Result<()> {
+    // Ephemeral isolated helper mode for sending CTRL_C_EVENT to sing-box.exe without ever
+    // calling AttachConsole/FreeConsole in the main GUI process (prevents ERROR_INVALID_HANDLE).
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.len() == 3 && raw_args[1] == "--send-ctrl-c" {
+        let code = raw_args[2]
+            .parse::<u32>()
+            .map(win_api::run_send_ctrl_c_helper)
+            .unwrap_or(2);
+        std::process::exit(code);
+    }
+
     mono_core::updater::cleanup_old_update_files();
 
     std::panic::set_hook(Box::new(|info| {
@@ -25,7 +36,7 @@ fn main() -> eframe::Result<()> {
         append_app_log(&format!("PANIC: {}", info));
     }));
 
-    let args: Vec<String> = std::env::args().collect();
+    let args = raw_args;
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let no_elevate = args.iter().any(|a| a == "--no-elevate");
     let elevated = is_elevated();
@@ -81,7 +92,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("monovpn")
+            .with_title("mono.vpn")
             .with_icon(app_icon)
             .with_inner_size([920.0, 660.0])
             .with_min_inner_size([720.0, 520.0])
@@ -93,7 +104,7 @@ fn main() -> eframe::Result<()> {
 
     let ctrl_exit = controller.clone();
     let res = eframe::run_native(
-        "monovpn",
+        "mono.vpn",
         options,
         Box::new(move |cc| {
             Ok(Box::new(MonovpnApp::new(

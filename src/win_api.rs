@@ -1,22 +1,23 @@
+use std::ffi::OsStr;
 use std::io::Write;
+use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use mono_core::win::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_window_visible, park_hwnd_offscreen,
-    position_hwnd_on_cursor_monitor, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard,
-    to_wide, wake_hidden_hwnd,
+    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, show_hwnd_on_cursor_monitor,
+    spawn_hidden_poll_guard, to_wide, wake_hidden_hwnd,
 };
 
 static NO_TRAY_CLI: OnceLock<bool> = OnceLock::new();
 static SYSTEM_PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOG_LOCK: Mutex<()> = Mutex::new(());
-static CONSOLE_LOCK: Mutex<()> = Mutex::new(());
 static POWER_RESUME_SEQ: AtomicU64 = AtomicU64::new(0);
 static NETWORK_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -57,8 +58,9 @@ pub fn emergency_reset_system_proxy() {
 
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
-    LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GetHandleInformation, GetLastError, LocalFree, ERROR_ACCESS_DENIED,
+    ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, ConvertInterfaceLuidToAlias, NotifyRouteChange2, MIB_IPFORWARD_ROW2,
@@ -75,8 +77,10 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Console::{
-    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_C_EVENT,
+    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleWindow, GetStdHandle,
+    SetConsoleCtrlHandler, CTRL_C_EVENT, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -89,8 +93,9 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent,
-    WaitForSingleObject, CREATE_NO_WINDOW, EVENT_MODIFY_STATE,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
+    EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -158,30 +163,308 @@ pub fn append_app_log(msg: &str) {
     drop(guard);
 }
 
-/// Attempts graceful shutdown via Windows CTRL_C_EVENT so sing-box runs `instance.Close()`
-/// (cleaning up Wintun adapter, routes, DNS, and WFP session), falling back to TerminateProcess.
+#[inline]
+fn is_valid_win_handle(h: HANDLE) -> bool {
+    !h.is_null() && h != INVALID_HANDLE_VALUE
+}
+
+/// Returns a guaranteed existing directory suitable for `Command::current_dir`,
+/// checking `preferred` first, then current_dir, then current_exe's parent, then `%TEMP%`.
+pub fn fallback_working_dir(preferred: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = preferred {
+        if p.is_dir() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Ok(cur) = std::env::current_dir() {
+        if cur.is_dir() {
+            return Some(cur);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if parent.is_dir() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    let tmp = std::env::temp_dir();
+    if tmp.is_dir() {
+        Some(tmp)
+    } else {
+        None
+    }
+}
+
+/// Safe process builder for a Windows GUI app:
+/// - explicitly sets stdin/stdout/stderr to `Stdio::null()` so broken/closed parent handles
+///   never fail `DuplicateHandle` with `ERROR_INVALID_HANDLE` (os error 6);
+/// - sets `CREATE_NO_WINDOW` (never combined with `DETACHED_PROCESS`);
+/// - ensures a valid working directory when the process cwd is missing/inaccessible.
+pub fn new_hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    if !std::env::current_dir().map(|d| d.is_dir()).unwrap_or(false) {
+        if let Some(fallback) = fallback_working_dir(None) {
+            cmd.current_dir(fallback);
+        }
+    }
+    cmd
+}
+
+/// Creates a closed-write-end anonymous pipe whose read end acts as an immediate-EOF `Stdio`
+/// when `\\.\NUL` (`Stdio::null()`) is unavailable or returns `ERROR_INVALID_HANDLE`.
+pub fn create_eof_stdin_stdio() -> std::io::Result<Stdio> {
+    unsafe {
+        let mut read_h: HANDLE = std::ptr::null_mut();
+        let mut write_h: HANDLE = std::ptr::null_mut();
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 0,
+        };
+        if CreatePipe(&mut read_h, &mut write_h, &sa, 0) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        CloseHandle(write_h);
+        if !is_valid_win_handle(read_h) {
+            return Err(std::io::Error::from_raw_os_error(6));
+        }
+        Ok(Stdio::from_raw_handle(read_h as _))
+    }
+}
+
+pub fn nul_device_openable() -> Result<(), u32> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\NUL")
+    {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.raw_os_error().unwrap_or(0) as u32),
+    }
+}
+
+fn describe_std_handle(kind: u32) -> String {
+    unsafe {
+        let h = GetStdHandle(kind);
+        if h.is_null() {
+            "null(0)".to_string()
+        } else if h == INVALID_HANDLE_VALUE {
+            "invalid_handle_value(-1)".to_string()
+        } else {
+            let mut flags: u32 = 0;
+            if GetHandleInformation(h, &mut flags) != 0 {
+                format!("valid(0x{:x},flags=0x{:x})", h as usize, flags)
+            } else {
+                format!("stale_invalid(0x{:x},err={})", h as usize, GetLastError())
+            }
+        }
+    }
+}
+
+/// Formats sanitized process-spawn diagnostics (no secrets/UUIDs/server hosts) for `monovpn.log`.
+pub fn format_spawn_diagnostics(
+    stage: &str,
+    err: &std::io::Error,
+    exe_exists: bool,
+    work_dir_exists: bool,
+    creation_flags: u32,
+    stdio_desc: &str,
+) -> String {
+    let has_console = unsafe { !GetConsoleWindow().is_null() };
+    let nul_status = nul_device_openable();
+    format!(
+        "process launch failed: stage={} os_err={:?} msg=\"{}\" exe_exists={} work_dir_exists={} creation_flags=0x{:08x} stdio=({}) has_console={} stdin={} stdout={} stderr={} nul_device={:?} elevated={}",
+        stage,
+        err.raw_os_error(),
+        err,
+        exe_exists,
+        work_dir_exists,
+        creation_flags,
+        stdio_desc,
+        has_console,
+        describe_std_handle(STD_INPUT_HANDLE),
+        describe_std_handle(STD_OUTPUT_HANDLE),
+        describe_std_handle(STD_ERROR_HANDLE),
+        nul_status,
+        is_elevated(),
+    )
+}
+
+/// Runs a hidden command capturing stdout/stderr with explicit stdio and a single controlled
+/// anonymous-pipe stdin fallback if Windows returns `ERROR_INVALID_HANDLE` (os error 6).
+pub fn output_hidden_command<S, F>(program: S, configure: F) -> std::io::Result<Output>
+where
+    S: AsRef<OsStr>,
+    F: Fn(&mut Command),
+{
+    let prog = program.as_ref();
+    let mut cmd = new_hidden_command(prog);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    configure(&mut cmd);
+    match cmd.output() {
+        Ok(out) => Ok(out),
+        Err(e) if e.raw_os_error() == Some(6) => {
+            append_app_log(&format_spawn_diagnostics(
+                "output_spawn",
+                &e,
+                Path::new(prog).is_file(),
+                std::env::current_dir().map(|d| d.is_dir()).unwrap_or(false),
+                CREATE_NO_WINDOW,
+                "stdin=null,stdout=piped,stderr=piped",
+            ));
+            let eof_stdin = create_eof_stdin_stdio()?;
+            let mut fb = new_hidden_command(prog);
+            fb.stdin(eof_stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure(&mut fb);
+            fb.output()
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_pid_singbox(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !is_valid_win_handle(h) {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&path_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("sing-box.exe"))
+            .unwrap_or(false)
+    }
+}
+
+/// Runs inside the ephemeral `monovpn.exe --send-ctrl-c <pid>` helper process.
+/// Isolates `AttachConsole`/`FreeConsole` completely away from the main GUI process.
+pub fn run_send_ctrl_c_helper(pid: u32) -> i32 {
+    if !is_pid_singbox(pid) {
+        return 2;
+    }
+    unsafe {
+        if !GetConsoleWindow().is_null() {
+            let _ = FreeConsole();
+        }
+        if AttachConsole(pid) == 0 {
+            return 4;
+        }
+        SetConsoleCtrlHandler(None, 1);
+        let ok = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
+        if ok {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = FreeConsole();
+        SetConsoleCtrlHandler(None, 0);
+        if ok { 0 } else { 3 }
+    }
+}
+
+fn ctrl_c_helper_exe() -> Option<PathBuf> {
+    let cur = std::env::current_exe().ok()?;
+    #[cfg(test)]
+    {
+        // Under `cargo test`, current_exe is the libtest harness (`deps/monovpn-<hash>.exe`).
+        // Prefer the built `monovpn.exe` binary next to `deps/..` if present so tests exercise
+        // the real isolated `--send-ctrl-c` helper without corrupting the test runner console.
+        if let Some(deps_dir) = cur.parent() {
+            if deps_dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
+                if let Some(profile_dir) = deps_dir.parent() {
+                    let bin = profile_dir.join("monovpn.exe");
+                    if bin.is_file() {
+                        return Some(bin);
+                    }
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            for rel in ["target\\debug\\monovpn.exe", "target\\release\\monovpn.exe"] {
+                let bin = cwd.join(rel);
+                if bin.is_file() {
+                    return Some(bin);
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(not(test))]
+    Some(cur)
+}
+
+fn send_ctrl_c_isolated(pid: u32) -> bool {
+    let Some(helper_exe) = ctrl_c_helper_exe() else {
+        return false;
+    };
+    let pid_str = pid.to_string();
+    let spawn_res = match new_hidden_command(&helper_exe)
+        .args(["--send-ctrl-c", &pid_str])
+        .spawn()
+    {
+        Ok(c) => Ok(c),
+        Err(e) if e.raw_os_error() == Some(6) => {
+            if let Ok(eof_stdin) = create_eof_stdin_stdio() {
+                new_hidden_command(&helper_exe)
+                    .stdin(eof_stdin)
+                    .args(["--send-ctrl-c", &pid_str])
+                    .spawn()
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    };
+
+    let mut helper = match spawn_res {
+        Ok(c) => c,
+        Err(e) => {
+            append_app_log(&format!(
+                "Failed to spawn --send-ctrl-c helper for pid={}: {}",
+                pid, e
+            ));
+            return false;
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < deadline {
+        match helper.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = helper.kill();
+    let _ = helper.wait();
+    false
+}
+
+/// Attempts graceful shutdown via isolated `monovpn.exe --send-ctrl-c <pid>` helper so sing-box
+/// runs `instance.Close()` (cleaning up Wintun, routes, DNS, WFP) without ever touching the
+/// parent GUI process's console/STD handles. Falls back to `TerminateProcess`.
 pub fn graceful_stop_child(child: &mut Child, timeout: Duration) -> bool {
-    if let Ok(Some(_)) = child.try_wait() {
+    if matches!(child.try_wait(), Ok(Some(_))) {
         return true;
     }
     let pid = child.id();
-    let signaled = {
-        let _lock = CONSOLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            let mut ok = false;
-            if AttachConsole(pid) != 0 {
-                // Ignore CTRL_C_EVENT in parent while delivering it to the child's hidden console
-                SetConsoleCtrlHandler(None, 1);
-                ok = GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0;
-                if ok {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                FreeConsole();
-                SetConsoleCtrlHandler(None, 0);
-            }
-            ok
-        }
-    };
+    let signaled = send_ctrl_c_isolated(pid);
 
     if signaled {
         let deadline = Instant::now() + timeout;
@@ -199,6 +482,9 @@ pub fn graceful_stop_child(child: &mut Child, timeout: Duration) -> bool {
         ));
     }
 
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return true;
+    }
     if let Err(e) = child.kill() {
         append_app_log(&format!("child.kill() for pid={} failed: {}", pid, e));
     }
@@ -208,11 +494,9 @@ pub fn graceful_stop_child(child: &mut Child, timeout: Duration) -> bool {
 
 pub fn flush_dns_cache() {
     std::thread::spawn(|| {
-        match Command::new("ipconfig.exe")
-            .arg("/flushdns")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
+        match output_hidden_command("ipconfig.exe", |cmd| {
+            cmd.arg("/flushdns");
+        }) {
             Ok(out) if !out.status.success() => {
                 append_app_log(&format!("ipconfig /flushdns exited with {}", out.status));
             }
@@ -226,10 +510,9 @@ pub fn flush_dns_cache() {
 
 pub fn kill_stale_singbox(expected_exe: Option<&Path>, runtime_config: &Path) {
     // Fast path: check if any sing-box.exe process exists at all
-    let list_out = Command::new("tasklist.exe")
-        .args(["/FI", "IMAGENAME eq sing-box.exe", "/FO", "CSV", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    let list_out = output_hidden_command("tasklist.exe", |cmd| {
+        cmd.args(["/FI", "IMAGENAME eq sing-box.exe", "/FO", "CSV", "/NH"]);
+    });
     if let Ok(out) = list_out {
         let text = String::from_utf8_lossy(&out.stdout);
         if !text.to_lowercase().contains("sing-box.exe") {
@@ -260,11 +543,9 @@ pub fn kill_stale_singbox(expected_exe: Option<&Path>, runtime_config: &Path) {
          }}",
         exe_esc, data_dir_esc, cfg_esc
     );
-    match Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
+    match output_hidden_command("powershell.exe", |cmd| {
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+    }) {
         Ok(out) if !out.status.success() => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             append_app_log(&format!(
@@ -356,7 +637,12 @@ impl ChildJobObject {
     pub fn new() -> Option<Self> {
         unsafe {
             let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if handle.is_null() {
+            if !is_valid_win_handle(handle) {
+                let err = GetLastError();
+                append_app_log(&format!(
+                    "ChildJobObject stage=job_create failed (err={})",
+                    err
+                ));
                 return None;
             }
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
@@ -368,33 +654,49 @@ impl ChildJobObject {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if ok == 0 {
+                let err = GetLastError();
                 CloseHandle(handle);
+                append_app_log(&format!(
+                    "ChildJobObject stage=job_set_info failed (err={})",
+                    err
+                ));
                 return None;
             }
             Some(Self { handle })
         }
     }
 
-    pub fn assign(&self, raw_proc_handle: isize) {
-        if !self.handle.is_null() && raw_proc_handle != 0 {
-            unsafe {
-                if AssignProcessToJobObject(self.handle, raw_proc_handle as HANDLE) == 0 {
-                    let err = GetLastError();
-                    append_app_log(&format!(
-                        "AssignProcessToJobObject failed (err={}); child cleanup will rely on shutdown",
-                        err
-                    ));
-                }
+    pub fn assign(&self, raw_proc_handle: isize) -> Result<(), u32> {
+        let proc_h = raw_proc_handle as HANDLE;
+        if !is_valid_win_handle(self.handle) || !is_valid_win_handle(proc_h) {
+            append_app_log(&format!(
+                "ChildJobObject stage=job_assign skipped: invalid handle (job_valid={}, proc_valid={})",
+                is_valid_win_handle(self.handle),
+                is_valid_win_handle(proc_h),
+            ));
+            return Err(6);
+        }
+        unsafe {
+            if AssignProcessToJobObject(self.handle, proc_h) == 0 {
+                let err = GetLastError();
+                append_app_log(&format!(
+                    "ChildJobObject stage=job_assign failed (err={}); child cleanup will rely on shutdown",
+                    err
+                ));
+                return Err(err);
             }
         }
+        Ok(())
     }
 }
 
 impl Drop for ChildJobObject {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
+        if is_valid_win_handle(self.handle) {
+            let h = self.handle;
+            self.handle = std::ptr::null_mut();
             unsafe {
-                CloseHandle(self.handle);
+                CloseHandle(h);
             }
         }
     }
@@ -503,11 +805,15 @@ impl SingleInstanceGuard {
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         unsafe {
-            if !self.show_event.is_null() {
-                CloseHandle(self.show_event);
+            if is_valid_win_handle(self.show_event) {
+                let h = self.show_event;
+                self.show_event = std::ptr::null_mut();
+                CloseHandle(h);
             }
-            if !self.mutex.is_null() {
-                CloseHandle(self.mutex);
+            if is_valid_win_handle(self.mutex) {
+                let h = self.mutex;
+                self.mutex = std::ptr::null_mut();
+                CloseHandle(h);
             }
         }
     }
@@ -516,7 +822,9 @@ impl Drop for SingleInstanceGuard {
 pub fn is_elevated() -> bool {
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+            || !is_valid_win_handle(token)
+        {
             return false;
         }
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
@@ -773,12 +1081,11 @@ fn is_registry_autostart_enabled() -> bool {
 }
 
 fn is_task_autostart_enabled() -> bool {
-    Command::new("schtasks.exe")
-        .args(["/Query", "/TN", TASK_NAME])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    output_hidden_command("schtasks.exe", |cmd| {
+        cmd.args(["/Query", "/TN", TASK_NAME]);
+    })
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 pub fn get_autostart_state() -> AutostartState {
@@ -845,11 +1152,10 @@ fn delete_task_autostart() -> Result<(), String> {
     if !is_task_autostart_enabled() {
         return Ok(());
     }
-    let out = Command::new("schtasks.exe")
-        .args(["/Delete", "/F", "/TN", TASK_NAME])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Не удалось запустить schtasks: {}", e))?;
+    let out = output_hidden_command("schtasks.exe", |cmd| {
+        cmd.args(["/Delete", "/F", "/TN", TASK_NAME]);
+    })
+    .map_err(|e| format!("Не удалось запустить schtasks: {}", e))?;
 
     if out.status.success() || !is_task_autostart_enabled() {
         Ok(())
@@ -943,12 +1249,11 @@ pub fn set_autostart(enable: bool, elevated: bool) -> Result<(), String> {
         let xml_path = dir.join("autostart_task.xml");
         std::fs::write(&xml_path, &xml_bytes).map_err(|e| e.to_string())?;
 
-        let out = Command::new("schtasks.exe")
-            .args(["/Create", "/F", "/TN", TASK_NAME, "/XML"])
-            .arg(&xml_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = output_hidden_command("schtasks.exe", |cmd| {
+            cmd.args(["/Create", "/F", "/TN", TASK_NAME, "/XML"])
+                .arg(&xml_path);
+        })
+        .map_err(|e| e.to_string())?;
 
         let _ = std::fs::remove_file(&xml_path);
 
@@ -1249,17 +1554,15 @@ mod tests {
         let path = std::env::temp_dir().join("monovpn_xml_schema_test.xml");
         std::fs::write(&path, &xml_bytes).unwrap();
 
-        let out = Command::new("schtasks.exe")
-            .args(["/Create", "/F", "/TN", "MonovpnXmlSchemaTest", "/XML"])
-            .arg(&path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .unwrap();
+        let out = output_hidden_command("schtasks.exe", |cmd| {
+            cmd.args(["/Create", "/F", "/TN", "MonovpnXmlSchemaTest", "/XML"])
+                .arg(&path);
+        })
+        .unwrap();
 
-        let _ = Command::new("schtasks.exe")
-            .args(["/Delete", "/F", "/TN", "MonovpnXmlSchemaTest"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        let _ = output_hidden_command("schtasks.exe", |cmd| {
+            cmd.args(["/Delete", "/F", "/TN", "MonovpnXmlSchemaTest"]);
+        });
         let _ = std::fs::remove_file(&path);
 
         let stderr = String::from_utf8_lossy(&out.stderr);

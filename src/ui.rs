@@ -2,12 +2,11 @@ use eframe::egui::{
     self, Align, Color32, CursorIcon, FontFamily, FontId, Frame, Key, Layout, Margin, Rect,
     RichText, Rounding, Sense, Stroke, Vec2, ViewportCommand,
 };
-use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
-    BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use mono_core::theme::{active_tokens, font_mono_medium, handle_frameless_resize, ThemeSync};
 use mono_core::updater::UpdaterHandle;
-use mono_core::widgets::{update_badge_interactive, update_modal_overlay};
+use mono_core::widgets::{
+    toast_overlay, update_badge_interactive, update_modal_overlay, update_settings_row,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -27,11 +26,11 @@ use crate::singbox::{
 };
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style, emergency_reset_system_proxy, get_autostart_state, get_clipboard_text,
-    get_device_hwid, hide_hwnd, is_elevated, is_window_visible, park_hwnd_offscreen,
-    position_hwnd_on_cursor_monitor, relaunch_as_admin, set_autostart, set_system_proxy,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, spawn_hotkey_listener, wake_hidden_hwnd,
-    AutostartState, DeviceIdentity, SingleInstanceGuard,
+    apply_dwm_style_for_theme, emergency_reset_system_proxy, get_autostart_state, get_clipboard_text,
+    get_device_hwid, hide_hwnd, is_elevated, is_window_visible, new_hidden_command,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, relaunch_as_admin, set_autostart,
+    set_system_proxy, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, spawn_hotkey_listener,
+    wake_hidden_hwnd, AutostartState, DeviceIdentity, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +66,8 @@ enum RouteFilter {
 pub struct MonovpnApp {
     ctrl: Arc<VpnController>,
     instance_guard: Option<Arc<SingleInstanceGuard>>,
+    _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    shutdown_requested: Arc<AtomicBool>,
     watcher_stop: Arc<AtomicBool>,
     watcher_thread: Option<std::thread::JoinHandle<()>>,
     show_requested: Arc<AtomicBool>,
@@ -117,6 +118,7 @@ pub struct MonovpnApp {
 
     status_toast: Option<(String, Instant)>,
     updater: UpdaterHandle,
+    theme: ThemeSync,
 }
 
 impl MonovpnApp {
@@ -127,11 +129,7 @@ impl MonovpnApp {
         start_minimized: bool,
         auto_connect: bool,
     ) -> Self {
-        configure_fonts_and_style(
-            &cc.egui_ctx,
-            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        );
+        let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
         let hwnd = cc
             .window_handle()
@@ -146,7 +144,7 @@ impl MonovpnApp {
             park_hwnd_offscreen(hwnd);
         } else {
             position_hwnd_on_cursor_monitor(hwnd);
-            apply_dwm_style(hwnd);
+            apply_dwm_style_for_theme(hwnd, theme.tokens.is_dark, theme.tokens.border_colorref());
         }
 
         let visible = Arc::new(AtomicBool::new(!start_minimized));
@@ -250,9 +248,22 @@ impl MonovpnApp {
             ctrl.send(ControllerCmd::Connect);
         }
 
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
+            let flag = shutdown_requested.clone();
+            let ctx_s = cc.egui_ctx.clone();
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_s.request_repaint();
+            }
+        });
+
         Self {
             ctrl,
             instance_guard: Some(guard),
+            _shutdown_listener,
+            shutdown_requested,
             watcher_stop,
             watcher_thread,
             show_requested,
@@ -296,6 +307,7 @@ impl MonovpnApp {
             direct_dns_buf: dir_dns,
             status_toast: None,
             updater,
+            theme,
         }
     }
 
@@ -352,6 +364,7 @@ impl MonovpnApp {
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.visible.store(show, Ordering::Relaxed);
         if show {
+            self.theme.sync_now(ctx, self.hwnd);
             if !self.was_visible || !is_window_visible(self.hwnd) {
                 self.was_visible = true;
                 self.pending_reveal = true;
@@ -359,7 +372,11 @@ impl MonovpnApp {
                 ctx.request_repaint();
             } else {
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.dwm_applied = true;
                 self.repaint_burst = 2;
                 ctx.request_repaint();
@@ -525,7 +542,12 @@ impl MonovpnApp {
                 TrayAction::OpenDataFolder => {
                     let dir = AppConfig::data_dir();
                     let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    if let Err(e) = new_hidden_command("explorer").arg(dir).spawn() {
+                        crate::win_api::append_app_log(&format!(
+                            "Failed to open data folder via explorer: {}",
+                            e
+                        ));
+                    }
                 }
                 TrayAction::Quit => {
                     self.force_quit = true;
@@ -623,18 +645,18 @@ impl MonovpnApp {
                 };
                 let tip = match &tel.state {
                     ConnectionState::Connected => format!(
-                        "monovpn · {} ({}) · ↓ {} ↑ {}",
+                        "mono.vpn · {} ({}) · ↓ {} ↑ {}",
                         tel.active_server_name,
                         display_mode.short_label(),
                         format_speed(tel.down_bps),
                         format_speed(tel.up_bps)
                     ),
                     ConnectionState::Connecting => {
-                        format!("monovpn · Подключение ({})...", display_mode.short_label())
+                        format!("mono.vpn · Подключение ({})...", display_mode.short_label())
                     }
-                    ConnectionState::Error(_) => "monovpn · Ошибка подключения".to_string(),
+                    ConnectionState::Error(_) => "mono.vpn · Ошибка подключения".to_string(),
                     ConnectionState::Disconnected => {
-                        format!("monovpn · Отключено ({})", display_mode.short_label())
+                        format!("mono.vpn · Отключено ({})", display_mode.short_label())
                     }
                 };
                 if let Some(ref mut tray) = self.tray {
@@ -671,8 +693,11 @@ impl MonovpnApp {
             (esc, tab)
         });
         if esc {
-            self.set_visible(ctx, false);
-            return true;
+            if !self.updater.snapshot().modal_open {
+                self.set_visible(ctx, false);
+                return true;
+            }
+            return false;
         }
         if let Some(t) = next_tab {
             self.tab = t;
@@ -872,11 +897,21 @@ impl eframe::App for MonovpnApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        clear_color()
+        self.theme.tokens.clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let show_signal = self.handle_background_events(ctx);
+
+        if self.shutdown_requested.swap(false, Ordering::SeqCst) {
+            self.force_quit = true;
+            self.tray = None;
+            self.release_instance_guard();
+            self.ctrl.shutdown();
+            emergency_reset_system_proxy();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
 
         if self.force_quit {
             return;
@@ -898,6 +933,7 @@ impl eframe::App for MonovpnApp {
         // DWM never flashes a stale/black OpenGL back-buffer.
         if self.startup_stage >= 2 {
             if is_vis && (!self.was_visible || (show_signal && !is_window_visible(self.hwnd))) {
+                self.theme.sync_now(ctx, self.hwnd);
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.dwm_applied = false;
@@ -908,13 +944,23 @@ impl eframe::App for MonovpnApp {
                 hide_hwnd(self.hwnd);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
+                self.theme.sync_now(ctx, self.hwnd);
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.dwm_applied = true;
                 self.repaint_burst = 3;
             } else if show_signal && is_vis {
+                self.theme.sync_now(ctx, self.hwnd);
                 show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style(self.hwnd);
+                apply_dwm_style_for_theme(
+                    self.hwnd,
+                    self.theme.tokens.is_dark,
+                    self.theme.tokens.border_colorref(),
+                );
                 self.dwm_applied = true;
                 self.repaint_burst = 2;
             }
@@ -940,14 +986,22 @@ impl eframe::App for MonovpnApp {
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
             show_hwnd_on_cursor_monitor(self.hwnd, false);
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(
+                self.hwnd,
+                self.theme.tokens.is_dark,
+                self.theme.tokens.border_colorref(),
+            );
             self.dwm_applied = true;
             self.was_visible = true;
             self.repaint_burst = 2;
         }
 
         if is_vis && !self.pending_reveal && !self.dwm_applied {
-            apply_dwm_style(self.hwnd);
+            apply_dwm_style_for_theme(
+                self.hwnd,
+                self.theme.tokens.is_dark,
+                self.theme.tokens.border_colorref(),
+            );
             self.dwm_applied = true;
         }
 
@@ -963,6 +1017,11 @@ impl eframe::App for MonovpnApp {
             return;
         }
 
+        if is_vis {
+            self.theme.poll(ctx, self.hwnd);
+        }
+        let th = self.theme.tokens;
+
         if let Some((_, t)) = &self.status_toast {
             if t.elapsed() > Duration::from_secs(3) {
                 self.status_toast = None;
@@ -977,8 +1036,8 @@ impl eframe::App for MonovpnApp {
             .unwrap_or_default();
 
         let outer = Frame::none()
-            .fill(BG_CANVAS)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .fill(th.bg)
+            .stroke(Stroke::new(1.0_f32, th.border))
             .inner_margin(Margin::same(0.0));
 
         egui::CentralPanel::default().frame(outer).show(ctx, |ui| {
@@ -986,7 +1045,7 @@ impl eframe::App for MonovpnApp {
 
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, BORDER_SUBTLE);
+            ui.painter().rect_filled(rect, 0.0, th.border);
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
@@ -1003,29 +1062,12 @@ impl eframe::App for MonovpnApp {
                 });
 
             if let Some((ref msg, _)) = self.status_toast {
-                let area = egui::Area::new(egui::Id::new("toast"))
-                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -14.0));
-                area.show(ctx, |ui| {
-                    Frame::none()
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.set_max_width(420.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(msg).size(12.0).color(TEXT_PRIMARY),
-                                )
-                                .wrap(),
-                            );
-                        });
-                });
+                toast_overlay(ctx, "monovpn_toast", msg);
             }
         });
 
         let mut restart_for_update = false;
-        update_modal_overlay(ctx, &self.updater, "monovpn", true, || {
+        update_modal_overlay(ctx, &self.updater, "mono.vpn", true, || {
             restart_for_update = true;
         });
         if restart_for_update {
@@ -1048,13 +1090,21 @@ impl eframe::App for MonovpnApp {
             self.repaint_burst -= 1;
             ctx.request_repaint();
         } else if is_vis && self.visible.load(Ordering::Relaxed) && is_window_visible(self.hwnd) {
-            ctx.request_repaint_after(Duration::from_millis(450));
+            let live = matches!(
+                tel.state,
+                ConnectionState::Connected | ConnectionState::Connecting
+            ) || self.status_toast.is_some()
+                || self.ctrl.busy_ping.load(Ordering::Relaxed)
+                || self.ctrl.busy_sub_refresh.load(Ordering::Relaxed)
+                || self.ctrl.busy_core_download.load(Ordering::Relaxed);
+            ctx.request_repaint_after(Duration::from_millis(if live { 500 } else { 1500 }));
         }
     }
 }
 
 impl MonovpnApp {
     fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tel: &TelemetrySnapshot) {
+        let th = self.theme.tokens;
         let header_height = 48.0;
         let (header_rect, header_resp) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), header_height),
@@ -1065,7 +1115,7 @@ impl MonovpnApp {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
-        ui.painter().rect_filled(header_rect, 0.0, BG_CANVAS);
+        ui.painter().rect_filled(header_rect, 0.0, th.bg);
 
         let mut child_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -1074,10 +1124,9 @@ impl MonovpnApp {
         );
 
         child_ui.label(
-            RichText::new("monovpn")
-                .font(FontId::new(14.5, FontFamily::Monospace))
-                .color(TEXT_PRIMARY)
-                .strong(),
+            RichText::new("mono.vpn")
+                .font(font_mono_medium(14.5))
+                .color(th.text),
         );
 
         child_ui.add_space(10.0);
@@ -1094,15 +1143,15 @@ impl MonovpnApp {
         };
 
         let (dot_col, status_txt) = match &tel.state {
-            ConnectionState::Connected => (TEXT_PRIMARY, format!("{} · ON", mode.short_label())),
-            ConnectionState::Connecting => (TEXT_SECONDARY, format!("{} · ...", mode.short_label())),
-            ConnectionState::Error(_) => (TEXT_MUTED, "ERR".to_string()),
-            ConnectionState::Disconnected => (TEXT_MUTED, mode.short_label().to_string()),
+            ConnectionState::Connected => (th.ok, format!("{} · ON", mode.short_label())),
+            ConnectionState::Connecting => (th.warn, format!("{} · ...", mode.short_label())),
+            ConnectionState::Error(_) => (th.danger, "ERR".to_string()),
+            ConnectionState::Disconnected => (th.muted, mode.short_label().to_string()),
         };
 
         Frame::none()
-            .fill(BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .fill(th.elevated)
+            .stroke(Stroke::new(1.0_f32, th.border))
             .rounding(Rounding::same(6.0))
             .inner_margin(Margin::symmetric(8.0, 3.0))
             .show(&mut child_ui, |ui| {
@@ -1113,7 +1162,7 @@ impl MonovpnApp {
                     ui.label(
                         RichText::new(status_txt)
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     );
                 });
             });
@@ -1128,21 +1177,17 @@ impl MonovpnApp {
             (Tab::Settings, "Настройки"),
         ];
 
-        for (t, label) in tabs {
-            let active = self.tab == t;
-            let fill = if active {
-                TEXT_PRIMARY
-            } else {
-                Color32::TRANSPARENT
-            };
-            let fg = if active { BG_CANVAS } else { TEXT_SECONDARY };
+        for (tab, label) in tabs {
+            let active = self.tab == tab;
+            let fill = if active { th.accent } else { Color32::TRANSPARENT };
+            let fg = if active { th.accent_fg } else { th.muted };
             let btn = egui::Button::new(RichText::new(label).size(12.5).color(fg))
                 .fill(fill)
                 .stroke(Stroke::NONE)
-                .rounding(Rounding::same(6.0))
+                .rounding(Rounding::same(th.radius_control))
                 .min_size(Vec2::new(0.0, 26.0));
             if child_ui.add(btn).clicked() {
-                self.tab = t;
+                self.tab = tab;
             }
         }
 
@@ -1164,6 +1209,7 @@ impl MonovpnApp {
         ctx: &egui::Context,
         tel: &TelemetrySnapshot,
     ) {
+        let th = self.theme.tokens;
         let cfg = self
             .ctrl
             .config
@@ -1178,7 +1224,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("ПОДКЛЮЧЕНИЕ")
                         .size(10.5)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1212,10 +1258,10 @@ impl MonovpnApp {
                     "Подключить"
                 };
 
-                let btn_fill = if is_connected { BG_SURFACE } else { TEXT_PRIMARY };
-                let btn_fg = if is_connected { TEXT_PRIMARY } else { BG_CANVAS };
+                let btn_fill = if is_connected { th.elevated } else { th.accent };
+                let btn_fg = if is_connected { th.text } else { th.accent_fg };
                 let btn_stroke = if is_connected {
-                    Stroke::new(1.0_f32, BORDER_STRONG)
+                    Stroke::new(1.0_f32, th.border_strong)
                 } else {
                     Stroke::NONE
                 };
@@ -1225,7 +1271,7 @@ impl MonovpnApp {
                 )
                 .fill(btn_fill)
                 .stroke(btn_stroke)
-                .rounding(Rounding::same(8.0))
+                .rounding(Rounding::same(th.radius_control))
                 .min_size(Vec2::new(148.0, 44.0));
 
                 // horizontal_top uses cross_align=Min, which pushes egui::Button labels to the top;
@@ -1265,7 +1311,7 @@ impl MonovpnApp {
                                     &srv.name,
                                     RichText::new(&srv.name)
                                         .size(15.0)
-                                        .color(TEXT_PRIMARY)
+                                        .color(th.text)
                                         .strong(),
                                     FontId::new(15.0, FontFamily::Proportional),
                                     name_max_w,
@@ -1293,11 +1339,14 @@ impl MonovpnApp {
                                     format!("Готов · {}:{}", srv.server, srv.port)
                                 }
                             };
+                            let sub_col = if matches!(tel.state, ConnectionState::Error(_)) {
+                                th.danger
+                            } else {
+                                th.muted
+                            };
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(sub_text).size(12.0).color(TEXT_SECONDARY),
-                                )
-                                .wrap(),
+                                egui::Label::new(RichText::new(sub_text).size(12.0).color(sub_col))
+                                    .wrap(),
                             );
                             if matches!(tel.state, ConnectionState::Connected) {
                                 ui.add_space(4.0);
@@ -1327,7 +1376,7 @@ impl MonovpnApp {
                             ui.label(
                                 RichText::new("Сервер не выбран")
                                     .size(15.0)
-                                    .color(TEXT_PRIMARY)
+                                    .color(th.text)
                                     .strong(),
                             );
                             ui.add_space(3.0);
@@ -1335,7 +1384,7 @@ impl MonovpnApp {
                                 ui.label(
                                     RichText::new("Добавьте подписку или ключ во вкладке Серверы")
                                         .size(12.0)
-                                        .color(TEXT_SECONDARY),
+                                        .color(th.muted),
                                 );
                                 if small_pill_btn(ui, "Перейти →", false).clicked() {
                                     self.tab = Tab::Servers;
@@ -1356,9 +1405,9 @@ impl MonovpnApp {
             if no_proxy_rules {
                 ui.add_space(10.0);
                 Frame::none()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .rounding(Rounding::same(7.0))
+                    .fill(th.elevated)
+                    .stroke(Stroke::new(1.0_f32, th.border_strong))
+                    .rounding(Rounding::same(th.radius_control))
                     .inner_margin(Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1371,7 +1420,7 @@ impl MonovpnApp {
                                         egui::Label::new(
                                             RichText::new("Выбран режим «Только свои правила», но нет правил для VPN — весь трафик идёт напрямую")
                                                 .size(11.5)
-                                                .color(TEXT_PRIMARY),
+                                                .color(th.text),
                                         )
                                         .wrap(),
                                     );
@@ -1397,9 +1446,9 @@ impl MonovpnApp {
             if cfg.settings.mode == VpnMode::Tun && !self.elevated {
                 ui.add_space(10.0);
                 Frame::none()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                    .rounding(Rounding::same(7.0))
+                    .fill(th.elevated)
+                    .stroke(Stroke::new(1.0_f32, th.border_strong))
+                    .rounding(Rounding::same(th.radius_control))
                     .inner_margin(Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1412,7 +1461,7 @@ impl MonovpnApp {
                                         egui::Label::new(
                                             RichText::new("Для режима TUN нужны права администратора (или переключитесь на Системный прокси)")
                                                 .size(11.5)
-                                                .color(TEXT_SECONDARY),
+                                                .color(th.muted),
                                         )
                                         .wrap(),
                                     );
@@ -1441,7 +1490,7 @@ impl MonovpnApp {
                                 &sub.name,
                                 RichText::new(&sub.name)
                                     .size(11.0)
-                                    .color(TEXT_MUTED)
+                                    .color(th.muted)
                                     .strong(),
                                 FontId::new(11.0, FontFamily::Proportional),
                                 name_max_w,
@@ -1461,12 +1510,12 @@ impl MonovpnApp {
                                         exp
                                     ))
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_SECONDARY),
+                                    .color(th.muted),
                                 );
                             });
                         });
                         ui.add_space(4.0);
-                        progress_bar(ui, frac, 4.0, TEXT_PRIMARY);
+                        progress_bar(ui, frac, 4.0, th.text);
                     }
                 }
             }
@@ -1536,14 +1585,14 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("СКОРОСТЬ ЗА ПОСЛЕДНИЕ 60 СЕК")
                         .size(10.5)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("пик: {}", format_speed(peak_bps)))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     );
                 });
             });
@@ -1569,7 +1618,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("РАСПРЕДЕЛЕНИЕ ТРАФИКА")
                         .size(10.5)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1582,7 +1631,7 @@ impl MonovpnApp {
                             format_bytes(d_bytes)
                         ))
                         .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_SECONDARY),
+                        .color(th.muted),
                     );
                 });
             });
@@ -1598,7 +1647,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("ТОП ПРИЛОЖЕНИЙ СЕЙЧАС")
                         .size(10.5)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1613,7 +1662,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("Подключите VPN, чтобы видеть куда уходит трафик по приложениям")
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
             } else {
                 let max_bytes = tel
@@ -1631,7 +1680,7 @@ impl MonovpnApp {
                         ui.label(
                             RichText::new(format!("{:02}", idx + 1))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                         let mut reserve = 90.0;
                         if app.proxy_bytes > 0 {
@@ -1644,7 +1693,7 @@ impl MonovpnApp {
                         truncated_label_capped(
                             ui,
                             &app.exe_name,
-                            RichText::new(&app.exe_name).size(13.0).color(TEXT_PRIMARY),
+                            RichText::new(&app.exe_name).size(13.0).color(th.text),
                             FontId::new(13.0, FontFamily::Proportional),
                             name_max_w,
                             None,
@@ -1659,19 +1708,20 @@ impl MonovpnApp {
                             ui.label(
                                 RichText::new(format_bytes(app.total()))
                                     .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY),
+                                    .color(th.text),
                             );
                         });
                     });
                     ui.add_space(4.0);
                     let frac = (app.total() as f32 / max_bytes as f32).clamp(0.015, 1.0);
-                    progress_bar(ui, frac, 4.0, TEXT_PRIMARY);
+                    progress_bar(ui, frac, 4.0, th.text);
                 }
             }
         });
     }
 
     fn render_servers_tab(&mut self, ui: &mut egui::Ui, tel: &TelemetrySnapshot) {
+        let th = self.theme.tokens;
         let is_refreshing = self.ctrl.busy_sub_refresh.load(Ordering::Relaxed);
         let is_pinging = self.ctrl.busy_ping.load(Ordering::Relaxed);
 
@@ -1680,7 +1730,7 @@ impl MonovpnApp {
             ui.label(
                 RichText::new("ДОБАВИТЬ ПОДПИСКУ ИЛИ КЛЮЧ")
                     .size(10.5)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(8.0);
@@ -1741,7 +1791,7 @@ impl MonovpnApp {
                             &sub.name,
                             RichText::new(&sub.name)
                                 .size(13.5)
-                                .color(TEXT_PRIMARY)
+                                .color(th.text)
                                 .strong(),
                             FontId::new(13.5, FontFamily::Proportional),
                             name_max_w,
@@ -1784,7 +1834,7 @@ impl MonovpnApp {
                                     exp
                                 ))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_SECONDARY),
+                                .color(th.muted),
                             );
                         }
                     }
@@ -1792,7 +1842,7 @@ impl MonovpnApp {
                     if let Some(ref err) = sub.last_error {
                         ui.add_space(4.0);
                         ui.add(
-                            egui::Label::new(RichText::new(err).size(11.5).color(TEXT_SECONDARY))
+                            egui::Label::new(RichText::new(err).size(11.5).color(th.danger))
                                 .wrap(),
                         );
                     } else if let Some(ref warn) = sub.hwid_warning {
@@ -1801,7 +1851,7 @@ impl MonovpnApp {
                             egui::Label::new(
                                 RichText::new(format!("Ответ провайдера: {}", warn))
                                     .size(11.5)
-                                    .color(TEXT_SECONDARY),
+                                    .color(th.muted),
                             )
                             .wrap(),
                         );
@@ -1864,7 +1914,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new(format!("СЕРВЕРЫ ({})", cfg.servers.len()))
                         .size(10.5)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.add_space(6.0);
@@ -1917,7 +1967,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("Список серверов пуст")
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
             } else {
                 let mut select_id: Option<String> = None;
@@ -1927,14 +1977,14 @@ impl MonovpnApp {
 
                 for srv in &list {
                     let is_sel = cfg.selected_server_id.as_deref() == Some(&srv.id);
-                    let row_fill = if is_sel { BG_SURFACE } else { BG_CARD };
-                    let row_stroke = if is_sel { BORDER_STRONG } else { BORDER_SUBTLE };
+                    let row_fill = if is_sel { th.elevated } else { th.surface };
+                    let row_stroke = if is_sel { th.border_strong } else { th.border };
 
                     ui.push_id(&srv.id, |ui| {
                         Frame::none()
                             .fill(row_fill)
                             .stroke(Stroke::new(1.0_f32, row_stroke))
-                            .rounding(Rounding::same(8.0))
+                            .rounding(Rounding::same(th.radius_control))
                             .inner_margin(Margin::symmetric(12.0, 9.0))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1944,9 +1994,9 @@ impl MonovpnApp {
                                             egui::Button::new(
                                                 RichText::new(fav_txt).size(13.0).color(
                                                     if srv.favorite {
-                                                        TEXT_PRIMARY
+                                                        th.text
                                                     } else {
-                                                        TEXT_MUTED
+                                                        th.muted
                                                     },
                                                 ),
                                             )
@@ -1975,9 +2025,9 @@ impl MonovpnApp {
                                                     &srv.name,
                                                     RichText::new(&srv.name).size(13.0).color(
                                                         if is_sel {
-                                                            TEXT_PRIMARY
+                                                            th.text
                                                         } else {
-                                                            TEXT_SECONDARY
+                                                            th.muted
                                                         },
                                                     ),
                                                     FontId::new(13.0, FontFamily::Proportional),
@@ -2019,11 +2069,12 @@ impl MonovpnApp {
                                             ping_id = Some(srv.id.clone());
                                         }
                                         if is_sel {
-                                            ui.label(
-                                                RichText::new("●")
-                                                    .size(10.0)
-                                                    .color(TEXT_PRIMARY),
-                                            );
+                                            let dot_col = if matches!(tel.state, ConnectionState::Connected) {
+                                                th.ok
+                                            } else {
+                                                th.accent
+                                            };
+                                            ui.label(RichText::new("●").size(10.0).color(dot_col));
                                         }
                                     });
                                 });
@@ -2092,6 +2143,7 @@ impl MonovpnApp {
     }
 
     fn render_traffic_tab(&mut self, ui: &mut egui::Ui, tel: &TelemetrySnapshot) {
+        let th = self.theme.tokens;
         glass_card(ui, |ui| {
             let narrow = ui.available_width() < 700.0;
             ui.horizontal(|ui| {
@@ -2214,7 +2266,7 @@ impl MonovpnApp {
                         ui.label(
                             RichText::new("Нет данных по трафику приложений")
                                 .size(12.0)
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                     } else {
                         let max_b = filtered.iter().map(|a| a.total()).max().unwrap_or(1).max(1);
@@ -2226,7 +2278,7 @@ impl MonovpnApp {
                                 ui.label(
                                     RichText::new(format!("{:02}", idx + 1))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(th.muted),
                                 );
                                 let mut reserve = 230.0;
                                 if app.active_conns > 0 {
@@ -2244,7 +2296,7 @@ impl MonovpnApp {
                                     &app.exe_name,
                                     RichText::new(&app.exe_name)
                                         .size(13.0)
-                                        .color(TEXT_PRIMARY),
+                                        .color(th.text),
                                     FontId::new(13.0, FontFamily::Proportional),
                                     name_max_w,
                                     None,
@@ -2276,13 +2328,13 @@ impl MonovpnApp {
                                     ui.label(
                                         RichText::new(format_bytes(app.total()))
                                             .font(FontId::new(12.0, FontFamily::Monospace))
-                                            .color(TEXT_PRIMARY),
+                                            .color(th.text),
                                     );
                                 });
                             });
                             ui.add_space(4.0);
                             let frac = (app.total() as f32 / max_b as f32).clamp(0.015, 1.0);
-                            progress_bar(ui, frac, 4.0, TEXT_PRIMARY);
+                            progress_bar(ui, frac, 4.0, th.text);
                         }
                     }
                 });
@@ -2309,7 +2361,7 @@ impl MonovpnApp {
                         ui.label(
                             RichText::new("Нет данных по доменам")
                                 .size(12.0)
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                     } else {
                         let max_b = filtered.iter().map(|d| d.total()).max().unwrap_or(1).max(1);
@@ -2324,7 +2376,7 @@ impl MonovpnApp {
                                     &dom.host,
                                     RichText::new(&dom.host)
                                         .font(FontId::new(12.5, FontFamily::Monospace))
-                                        .color(TEXT_PRIMARY),
+                                        .color(th.text),
                                     FontId::new(12.5, FontFamily::Monospace),
                                     host_max_w,
                                     None,
@@ -2344,13 +2396,13 @@ impl MonovpnApp {
                                     ui.label(
                                         RichText::new(format_bytes(dom.total()))
                                             .font(FontId::new(12.0, FontFamily::Monospace))
-                                            .color(TEXT_PRIMARY),
+                                            .color(th.text),
                                     );
                                 });
                             });
                             ui.add_space(4.0);
                             let frac = (dom.total() as f32 / max_b as f32).clamp(0.015, 1.0);
-                            progress_bar(ui, frac, 3.5, TEXT_SECONDARY);
+                            progress_bar(ui, frac, 3.5, th.muted);
                         }
                     }
                 });
@@ -2391,7 +2443,7 @@ impl MonovpnApp {
                         ui.label(
                             RichText::new("Нет активных соединений")
                                 .size(12.0)
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                     } else {
                         for (idx, c) in filtered.iter().enumerate() {
@@ -2402,7 +2454,7 @@ impl MonovpnApp {
                                 truncated_label_capped(
                                     ui,
                                     &c.process,
-                                    RichText::new(&c.process).size(12.0).color(TEXT_PRIMARY),
+                                    RichText::new(&c.process).size(12.0).color(th.text),
                                     FontId::new(12.0, FontFamily::Proportional),
                                     120.0,
                                     None,
@@ -2414,7 +2466,7 @@ impl MonovpnApp {
                                     &endpoint,
                                     RichText::new(&endpoint)
                                         .font(FontId::new(11.5, FontFamily::Monospace))
-                                        .color(TEXT_SECONDARY),
+                                        .color(th.muted),
                                     FontId::new(11.5, FontFamily::Monospace),
                                     endpoint_max_w,
                                     None,
@@ -2429,7 +2481,7 @@ impl MonovpnApp {
                                             format_bytes(c.upload)
                                         ))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(th.muted),
                                     );
                                 });
                             });
@@ -2443,7 +2495,7 @@ impl MonovpnApp {
                         ui.label(
                             RichText::new("Логи ядра sing-box появятся после подключения")
                                 .size(12.0)
-                                .color(TEXT_MUTED),
+                                .color(th.muted),
                         );
                     } else {
                         for line in tel.logs.iter().rev() {
@@ -2451,7 +2503,7 @@ impl MonovpnApp {
                                 egui::Label::new(
                                     RichText::new(line)
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_SECONDARY),
+                                        .color(th.muted),
                                 )
                                 .wrap(),
                             );
@@ -2463,6 +2515,7 @@ impl MonovpnApp {
     }
 
     fn render_routing_tab(&mut self, ui: &mut egui::Ui, tel: &TelemetrySnapshot) {
+        let th = self.theme.tokens;
         let cfg = self
             .ctrl
             .config
@@ -2476,7 +2529,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("РЕЖИМ МАРШРУТИЗАЦИИ")
                         .size(10.5)
-                        .color(TEXT_MUTED)
+                        .color(th.muted)
                         .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2505,12 +2558,12 @@ impl MonovpnApp {
                     let active = cfg.settings.routing_preset == p;
                     ui.push_id(("preset_card", idx), |ui| {
                         let resp = Frame::none()
-                            .fill(if active { BG_SURFACE } else { BG_CANVAS })
+                            .fill(if active { th.elevated } else { th.bg })
                             .stroke(Stroke::new(
                                 1.0_f32,
-                                if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                                if active { th.text } else { th.border },
                             ))
-                            .rounding(Rounding::same(8.0))
+                            .rounding(Rounding::same(th.radius_control))
                             .inner_margin(Margin::symmetric(12.0, 10.0))
                             .show(ui, |ui| {
                                 ui.set_min_width((cw - 26.0).max(100.0));
@@ -2520,7 +2573,7 @@ impl MonovpnApp {
                                         egui::Label::new(
                                             RichText::new(p.label())
                                                 .size(13.0)
-                                                .color(TEXT_PRIMARY)
+                                                .color(th.text)
                                                 .strong(),
                                         )
                                         .wrap(),
@@ -2530,7 +2583,7 @@ impl MonovpnApp {
                                         egui::Label::new(
                                             RichText::new(p.description())
                                                 .size(11.0)
-                                                .color(TEXT_SECONDARY),
+                                                .color(th.muted),
                                         )
                                         .wrap(),
                                     );
@@ -2572,7 +2625,7 @@ impl MonovpnApp {
             ui.label(
                 RichText::new("БЫСТРЫЕ ПРАВИЛА ДЛЯ ПРОГРАММ")
                     .size(10.5)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(8.0);
@@ -2631,7 +2684,7 @@ impl MonovpnApp {
             ui.label(
                 RichText::new("СВОИ ПРАВИЛА")
                     .size(10.5)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(8.0);
@@ -2682,7 +2735,7 @@ impl MonovpnApp {
                 ui.label(
                     RichText::new("Правил пока нет. Можно также добавлять их в 1 клик из вкладки Трафик.")
                         .size(12.0)
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 );
             } else {
                 let mut toggle_id: Option<String> = None;
@@ -2692,9 +2745,9 @@ impl MonovpnApp {
 
                 for (idx, rule) in cfg.settings.custom_rules.iter().enumerate() {
                     Frame::none()
-                        .fill(BG_SURFACE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(7.0))
+                        .fill(th.elevated)
+                        .stroke(Stroke::new(1.0_f32, th.border))
+                        .rounding(Rounding::same(th.radius_control))
                         .inner_margin(Margin::symmetric(10.0, 7.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -2710,9 +2763,9 @@ impl MonovpnApp {
                                     RichText::new(&rule.value)
                                         .font(FontId::new(12.5, FontFamily::Monospace))
                                         .color(if rule.enabled {
-                                            TEXT_PRIMARY
+                                            th.text
                                         } else {
-                                            TEXT_MUTED
+                                            th.muted
                                         }),
                                     FontId::new(12.5, FontFamily::Monospace),
                                     val_max_w,
@@ -2796,12 +2849,13 @@ impl MonovpnApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let th = self.theme.tokens;
         // Windows startup section
         glass_card(ui, |ui| {
             ui.label(
                 RichText::new("АВТОЗАПУСК И WINDOWS")
                     .size(10.5)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(10.0);
@@ -2812,7 +2866,7 @@ impl MonovpnApp {
                     &mut auto_on,
                     RichText::new("Автозапуск с Windows (свёрнутым в трей)")
                         .size(13.0)
-                        .color(TEXT_PRIMARY),
+                        .color(th.text),
                 )
                 .changed()
             {
@@ -2841,9 +2895,9 @@ impl MonovpnApp {
                         RichText::new("Тихий запуск с правами админа (Task Scheduler, без UAC для TUN)")
                             .size(13.0)
                             .color(if self.elevated {
-                                TEXT_PRIMARY
+                                th.text
                             } else {
-                                TEXT_MUTED
+                                th.muted
                             }),
                     ),
                 );
@@ -2875,7 +2929,7 @@ impl MonovpnApp {
                         &mut cfg.settings.auto_connect,
                         RichText::new("Автоподключение к последнему серверу при запуске")
                             .size(13.0)
-                            .color(TEXT_PRIMARY),
+                            .color(th.text),
                     )
                     .changed()
                 {
@@ -2887,7 +2941,7 @@ impl MonovpnApp {
                         &mut cfg.settings.hotkey_enabled,
                         RichText::new("Глобальный хоткей Ctrl+Alt+V (вкл/выкл VPN)")
                             .size(13.0)
-                            .color(TEXT_PRIMARY),
+                            .color(th.text),
                     )
                     .changed()
                 {
@@ -2936,7 +2990,7 @@ impl MonovpnApp {
             ui.label(
                 RichText::new("СЕТЬ И ЯДРО SING-BOX")
                     .size(10.5)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(10.0);
@@ -2945,25 +2999,25 @@ impl MonovpnApp {
                 .num_columns(4)
                 .spacing(Vec2::new(10.0, 8.0))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Mixed порт:").size(12.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Mixed порт:").size(12.5).color(th.muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.mixed_port_buf).desired_width(90.0),
                     );
                     ui.label(
                         RichText::new("Clash API порт:")
                             .size(12.5)
-                            .color(TEXT_SECONDARY),
+                            .color(th.muted),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.clash_port_buf).desired_width(90.0),
                     );
                     ui.end_row();
 
-                    ui.label(RichText::new("Remote DNS:").size(12.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Remote DNS:").size(12.5).color(th.muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.remote_dns_buf).desired_width(140.0),
                     );
-                    ui.label(RichText::new("Direct DNS:").size(12.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Direct DNS:").size(12.5).color(th.muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.direct_dns_buf).desired_width(140.0),
                     );
@@ -2978,7 +3032,7 @@ impl MonovpnApp {
                         &mut cfg.settings.strict_route,
                         RichText::new("Строгий TUN-маршрут (защита от утечки DNS Windows SMHNR)")
                             .size(12.5)
-                            .color(TEXT_PRIMARY),
+                            .color(th.text),
                     )
                     .on_hover_text(
                         "Блокирует утечку UDP/53 на физические адаптеры. Отключите при конфликте с VirtualBox или локальными службами.",
@@ -2994,7 +3048,7 @@ impl MonovpnApp {
                         &mut cfg.settings.debug_log,
                         RichText::new("Подробные debug-логи ядра sing-box (для диагностики роутинга)")
                             .size(12.5)
-                            .color(TEXT_PRIMARY),
+                            .color(th.text),
                     )
                     .changed()
                 {
@@ -3121,7 +3175,7 @@ impl MonovpnApp {
                 egui::Label::new(
                     RichText::new(core_status)
                         .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                 )
                 .wrap(),
             );
@@ -3134,7 +3188,7 @@ impl MonovpnApp {
             ui.label(
                 RichText::new("УТИЛИТЫ И УСТРОЙСТВО")
                     .size(10.5)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(10.0);
@@ -3142,7 +3196,12 @@ impl MonovpnApp {
                 if mono_button(ui, "Открыть папку данных").clicked() {
                     let dir = AppConfig::data_dir();
                     let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    if let Err(e) = new_hidden_command("explorer").arg(dir).spawn() {
+                        crate::win_api::append_app_log(&format!(
+                            "Failed to open data folder via explorer: {}",
+                            e
+                        ));
+                    }
                 }
                 if mono_button(ui, "Сбросить системный прокси").clicked() {
                     match set_system_proxy(false, "") {
@@ -3170,7 +3229,7 @@ impl MonovpnApp {
                     &hwid_line,
                     RichText::new(&hwid_line)
                         .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(th.muted),
                     FontId::new(11.0, FontFamily::Monospace),
                     text_w,
                     None,
@@ -3190,7 +3249,7 @@ impl MonovpnApp {
                         AppConfig::config_file().display()
                     ))
                     .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
+                    .color(th.muted),
                 )
                 .wrap(),
             );
@@ -3203,17 +3262,17 @@ impl MonovpnApp {
             ui.label(
                 RichText::new("ОБНОВЛЕНИЯ")
                     .size(10.5)
-                    .color(TEXT_MUTED)
+                    .color(th.muted)
                     .strong(),
             );
             ui.add_space(10.0);
 
-            let (mut check_updates, skipped_tag) = self
+            let mut check_updates = self
                 .ctrl
                 .config
                 .lock()
-                .map(|c| (c.check_updates, c.skipped_update_tag.clone()))
-                .unwrap_or((true, String::new()));
+                .map(|c| c.check_updates)
+                .unwrap_or(true);
 
             if ui
                 .checkbox(&mut check_updates, "Проверять обновления на GitHub в фоне")
@@ -3226,75 +3285,17 @@ impl MonovpnApp {
             }
 
             ui.add_space(8.0);
-            let upd = self.updater.snapshot();
-            let status_text = if upd.checking {
-                "Проверка обновлений...".to_string()
-            } else if let Some(ref info) = upd.info {
-                if info.is_newer {
-                    format!(
-                        "Доступна новая версия {} (текущая v{})",
-                        info.latest_tag,
-                        env!("CARGO_PKG_VERSION")
-                    )
-                } else {
-                    format!("Установлена актуальная версия v{}", env!("CARGO_PKG_VERSION"))
-                }
-            } else if let Some(ref err) = upd.last_error {
-                format!("Ошибка проверки: {}", err)
-            } else {
-                format!("Текущая версия v{}", env!("CARGO_PKG_VERSION"))
-            };
-
-            ui.label(
-                RichText::new(status_text)
-                    .font(FontId::new(11.5, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY),
-            );
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                let check_lbl = if upd.checking {
-                    "Проверка..."
-                } else {
-                    "Проверить сейчас"
-                };
-                if mono_button(ui, check_lbl).clicked() && !upd.checking {
-                    self.updater.check_now();
-                }
-
-                if let Some(ref info) = upd.info {
-                    if info.is_newer {
-                        if mono_button(ui, "Обновить").clicked() {
-                            self.updater.open_modal();
-                        }
-                        let is_skipped = skipped_tag == info.latest_tag;
-                        let skip_lbl = if is_skipped {
-                            "Показать снова"
-                        } else {
-                            "Пропустить"
-                        };
-                        if mono_button(ui, skip_lbl).clicked() {
-                            if let Ok(mut c) = self.ctrl.config.lock() {
-                                c.skipped_update_tag = if is_skipped {
-                                    String::new()
-                                } else {
-                                    info.latest_tag.clone()
-                                };
-                                c.save();
-                            }
-                        }
-                    }
-                }
-            });
+            update_settings_row(ui, &self.updater, true);
         });
     }
 }
 
 fn header_icon_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Response {
+    let th = active_tokens(ui.ctx());
     let btn = egui::Button::new(
         RichText::new(label)
             .font(FontId::new(13.0, FontFamily::Monospace))
-            .color(TEXT_SECONDARY),
+            .color(th.muted),
     )
     .fill(Color32::TRANSPARENT)
     .stroke(Stroke::NONE)
@@ -3304,18 +3305,15 @@ fn header_icon_btn(ui: &mut egui::Ui, label: &str, tooltip: &str) -> egui::Respo
 }
 
 fn small_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let fill = if active {
-        Color32::from_rgb(245, 245, 248)
-    } else {
-        BG_SURFACE
-    };
-    let text_col = if active { BG_CANVAS } else { TEXT_SECONDARY };
+    let th = active_tokens(ui.ctx());
+    let fill = if active { th.accent } else { th.elevated };
+    let text_col = if active { th.accent_fg } else { th.muted };
     let btn = egui::Button::new(RichText::new(label).size(11.5).color(text_col))
         .fill(fill)
         .stroke(if active {
             Stroke::NONE
         } else {
-            Stroke::new(1.0_f32, BORDER_SUBTLE)
+            Stroke::new(1.0_f32, th.border)
         })
         .rounding(Rounding::same(6.0))
         .min_size(Vec2::new(0.0, 24.0));
@@ -3323,25 +3321,27 @@ fn small_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respons
 }
 
 fn mono_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).size(12.0).color(TEXT_PRIMARY))
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(7.0))
+    let th = active_tokens(ui.ctx());
+    let btn = egui::Button::new(RichText::new(label).size(12.0).color(th.text))
+        .fill(th.elevated)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_control))
         .min_size(Vec2::new(0.0, 30.0));
     ui.add(btn)
 }
 
 fn badge_pill(ui: &mut egui::Ui, text: &str) {
+    let th = active_tokens(ui.ctx());
     Frame::none()
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .fill(th.elevated)
+        .stroke(Stroke::new(1.0_f32, th.border))
         .rounding(Rounding::same(4.0))
         .inner_margin(Margin::symmetric(5.0, 2.0))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
                     .font(FontId::new(10.0, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY),
+                    .color(th.muted),
             );
         });
 }
@@ -3352,23 +3352,24 @@ fn badge_pill_truncated(
     max_w: f32,
     hover_text: Option<&str>,
 ) {
+    let th = active_tokens(ui.ctx());
     let font_id = FontId::new(10.0, FontFamily::Monospace);
     let inner_cap = (max_w - 12.0).max(48.0);
     let measured = ui
-        .fonts(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), TEXT_SECONDARY).size().x)
+        .fonts(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), th.muted).size().x)
         + 4.0;
     let label_w = measured.min(inner_cap);
     let truncated = measured > inner_cap;
 
     let resp = Frame::none()
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .fill(th.elevated)
+        .stroke(Stroke::new(1.0_f32, th.border))
         .rounding(Rounding::same(4.0))
         .inner_margin(Margin::symmetric(5.0, 2.0))
         .show(ui, |ui| {
             ui.set_max_width(label_w);
             ui.add(
-                egui::Label::new(RichText::new(text).font(font_id).color(TEXT_SECONDARY))
+                egui::Label::new(RichText::new(text).font(font_id).color(th.muted))
                     .truncate(),
             )
         })
@@ -3389,9 +3390,10 @@ fn truncated_label_capped(
     max_w: f32,
     hover_text: Option<&str>,
 ) {
+    let th = active_tokens(ui.ctx());
     let cap = max_w.max(32.0);
     let measured = ui
-        .fonts(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), TEXT_PRIMARY).size().x)
+        .fonts(|f| f.layout_no_wrap(text.to_string(), font_id.clone(), th.text).size().x)
         + 6.0;
     let w = measured.min(cap);
     let h = (font_id.size + 5.0).max(18.0);
@@ -3409,12 +3411,13 @@ fn truncated_label_capped(
 }
 
 fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let th = active_tokens(ui.ctx());
     let outer_w = ui.available_width();
     let inner_w = (outer_w - 34.0).max(100.0);
     Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(10.0))
+        .fill(th.surface)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_card))
         .inner_margin(Margin::symmetric(16.0, 14.0))
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
@@ -3426,18 +3429,19 @@ fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) {
+    let th = active_tokens(ui.ctx());
     let inner_w = (width - 30.0).max(80.0);
     Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(Rounding::same(10.0))
+        .fill(th.surface)
+        .stroke(Stroke::new(1.0_f32, th.border))
+        .rounding(Rounding::same(th.radius_card))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             ui.vertical(|ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(title).size(10.0).color(TEXT_MUTED).strong())
+                    egui::Label::new(RichText::new(title).size(10.0).color(th.muted).strong())
                         .truncate(),
                 );
                 ui.add_space(4.0);
@@ -3445,14 +3449,14 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
                     egui::Label::new(
                         RichText::new(value)
                             .font(FontId::new(18.0, FontFamily::Monospace))
-                            .color(TEXT_PRIMARY)
+                            .color(th.text)
                             .strong(),
                     )
                     .truncate(),
                 );
                 ui.add_space(2.0);
                 ui.add(
-                    egui::Label::new(RichText::new(sub).size(11.0).color(TEXT_SECONDARY))
+                    egui::Label::new(RichText::new(sub).size(11.0).color(th.muted))
                         .truncate(),
                 );
             });
@@ -3460,10 +3464,11 @@ fn kpi_card(ui: &mut egui::Ui, width: f32, title: &str, value: &str, sub: &str) 
 }
 
 fn progress_bar(ui: &mut egui::Ui, frac: f32, height: f32, fill: Color32) {
+    let th = active_tokens(ui.ctx());
     let avail = ui.available_width();
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(avail, height), Sense::hover());
     ui.painter()
-        .rect_filled(bar_rect, Rounding::same(height * 0.5), BAR_EMPTY);
+        .rect_filled(bar_rect, Rounding::same(height * 0.5), th.elevated);
     let fill_rect = Rect::from_min_size(
         bar_rect.min,
         Vec2::new((avail * frac.clamp(0.0, 1.0)).max(2.0), height),
@@ -3477,6 +3482,7 @@ fn render_speed_chart(
     history: &std::collections::VecDeque<(u64, u64)>,
     height: f32,
 ) {
+    let th = active_tokens(ui.ctx());
     let avail_w = ui.available_width();
     let n = history.len().max(1);
     let max_val = history
@@ -3500,7 +3506,7 @@ fn render_speed_chart(
         );
 
         ui.painter()
-            .rect_filled(col_rect, Rounding::same(2.0), BAR_EMPTY);
+            .rect_filled(col_rect, Rounding::same(2.0), th.elevated);
 
         if down > 0 {
             let frac = (down as f32 / max_val as f32).clamp(0.02, 1.0);
@@ -3509,11 +3515,7 @@ fn render_speed_chart(
                 egui::pos2(x, rect.top() + height - fill_h),
                 egui::pos2(x + bar_w, rect.top() + height),
             );
-            let col = if resp.hovered() {
-                TEXT_PRIMARY
-            } else {
-                Color32::from_rgb(235, 235, 240)
-            };
+            let col = if resp.hovered() { th.text } else { th.accent };
             ui.painter().rect_filled(r, Rounding::same(2.0), col);
         }
 
@@ -3525,7 +3527,7 @@ fn render_speed_chart(
                 egui::pos2(x + bar_w * 0.45, rect.top() + height),
             );
             ui.painter()
-                .rect_filled(r, Rounding::same(1.5), Color32::from_rgb(130, 130, 140));
+                .rect_filled(r, Rounding::same(1.5), th.muted);
         }
 
         let secs_ago = n.saturating_sub(1 + i);
@@ -3551,16 +3553,17 @@ fn render_speed_chart(
             align,
             lbl,
             FontId::new(10.0, FontFamily::Monospace),
-            TEXT_MUTED,
+            th.muted,
         );
     }
 }
 
 fn render_split_bar(ui: &mut egui::Ui, proxy_bytes: u64, direct_bytes: u64) {
+    let th = active_tokens(ui.ctx());
     let avail_w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 10.0), Sense::hover());
     ui.painter()
-        .rect_filled(rect, Rounding::same(5.0), BAR_EMPTY);
+        .rect_filled(rect, Rounding::same(5.0), th.elevated);
 
     let sum = proxy_bytes.saturating_add(direct_bytes);
     if sum == 0 {
@@ -3578,7 +3581,7 @@ fn render_split_bar(ui: &mut egui::Ui, proxy_bytes: u64, direct_bytes: u64) {
                 ne: if direct_bytes == 0 { 5.0 } else { 2.0 },
                 se: if direct_bytes == 0 { 5.0 } else { 2.0 },
             },
-            TEXT_PRIMARY,
+            th.text,
         );
     }
     let d_w = avail_w - p_w;
@@ -3595,7 +3598,7 @@ fn render_split_bar(ui: &mut egui::Ui, proxy_bytes: u64, direct_bytes: u64) {
                 ne: 5.0,
                 se: 5.0,
             },
-            Color32::from_rgb(100, 100, 110),
+            th.muted,
         );
     }
 }
