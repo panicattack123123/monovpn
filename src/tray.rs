@@ -6,11 +6,10 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::model::{RoutingPreset, VpnMode};
-use crate::win_api::{
-    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible, wake_hidden_hwnd,
-};
+use crate::win_api::{get_system_dpi, wake_hidden_hwnd};
 
 pub enum TrayAction {
+    ToggleWindow,
     ShowWindow,
     ToggleConnect,
     Reconnect,
@@ -100,7 +99,6 @@ impl AppTray {
         let (tx, rx) = mpsc::channel::<TrayAction>();
 
         let ctx_icon = ctx.clone();
-        let vis_icon = visible_flag.clone();
         let tx_icon = tx.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
@@ -109,17 +107,9 @@ impl AppTray {
                 ..
             } = event
             {
-                let fg = get_foreground_hwnd();
-                let open_and_focused = is_window_visible(hwnd) && fg == hwnd;
-                if open_and_focused {
-                    vis_icon.store(false, Ordering::Relaxed);
-                    hide_hwnd(hwnd);
-                } else {
-                    let _ = tx_icon.send(TrayAction::ShowWindow);
-                    vis_icon.store(true, Ordering::Relaxed);
-                    wake_hidden_hwnd(hwnd);
-                    ctx_icon.request_repaint();
-                }
+                let _ = tx_icon.send(TrayAction::ToggleWindow);
+                wake_hidden_hwnd(hwnd);
+                ctx_icon.request_repaint();
             }
         }));
 

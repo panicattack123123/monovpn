@@ -26,11 +26,12 @@ use crate::singbox::{
 };
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style_for_theme, emergency_reset_system_proxy, get_autostart_state, get_clipboard_text,
-    get_device_hwid, hide_hwnd, is_elevated, is_window_visible, new_hidden_command,
-    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, relaunch_as_admin, set_autostart,
-    set_system_proxy, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, spawn_hotkey_listener,
-    wake_hidden_hwnd, AutostartState, DeviceIdentity, SingleInstanceGuard,
+    apply_dwm_style_for_theme, emergency_reset_system_proxy, get_autostart_state,
+    get_clipboard_text, get_device_hwid, hide_hwnd, hide_window_and_restore_focus, is_elevated,
+    is_window_visible, new_hidden_command, notify_hotkey_listener, park_hwnd_offscreen,
+    position_hwnd_on_cursor_monitor, relaunch_as_admin, set_autostart, set_system_proxy,
+    show_window_fullscreen_aware, spawn_hotkey_listener, wake_hidden_hwnd, AutostartState,
+    DeviceIdentity, MonitorTarget, RevealOptions, SingleInstanceGuard, WindowAnchor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,8 @@ pub struct MonovpnApp {
     was_visible: bool,
     pending_reveal: bool,
     repaint_burst: u8,
+    prev_fg_hwnd: isize,
+    temp_topmost: bool,
     force_quit: bool,
 
     // Cached system state
@@ -206,18 +209,6 @@ impl MonovpnApp {
             hwnd,
         ));
 
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let vis = visible.clone();
-                move || vis.load(Ordering::Relaxed)
-            },
-            {
-                let stop = ctrl.stop.clone();
-                move || stop.load(Ordering::Relaxed)
-            },
-        );
-
         let (hk_tx, hotkey_rx) = mpsc::channel();
         let hotkey_enabled_flag = Arc::new(AtomicBool::new(hk_enabled));
         spawn_hotkey_listener(hk_tx, ctrl.stop.clone(), hotkey_enabled_flag.clone(), hwnd);
@@ -277,6 +268,8 @@ impl MonovpnApp {
             was_visible: !start_minimized,
             pending_reveal: false,
             repaint_burst: 2,
+            prev_fg_hwnd: 0,
+            temp_topmost: false,
             force_quit: false,
             elevated: is_elevated(),
             autostart: get_autostart_state(),
@@ -361,6 +354,31 @@ impl MonovpnApp {
         }
     }
 
+    fn reveal_now(&mut self, ctx: &egui::Context) {
+        self.theme.sync_now(ctx, self.hwnd);
+        let out = show_window_fullscreen_aware(
+            self.hwnd,
+            RevealOptions {
+                width_logical: 920.0,
+                height_logical: 660.0,
+                anchor: WindowAnchor::Center,
+                monitor: MonitorTarget::Cursor,
+                always_topmost: false,
+                toolwindow: false,
+            },
+        );
+        if out.prev_fg_hwnd != 0 {
+            self.prev_fg_hwnd = out.prev_fg_hwnd;
+        }
+        self.temp_topmost = out.topmost_applied;
+        apply_dwm_style_for_theme(
+            self.hwnd,
+            self.theme.tokens.is_dark,
+            self.theme.tokens.border_colorref(),
+        );
+        self.dwm_applied = true;
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
         self.visible.store(show, Ordering::Relaxed);
         if show {
@@ -369,15 +387,10 @@ impl MonovpnApp {
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.dwm_applied = false;
+                wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style_for_theme(
-                    self.hwnd,
-                    self.theme.tokens.is_dark,
-                    self.theme.tokens.border_colorref(),
-                );
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 2;
                 ctx.request_repaint();
             }
@@ -385,7 +398,9 @@ impl MonovpnApp {
             self.was_visible = false;
             self.pending_reveal = false;
             self.repaint_burst = 0;
-            hide_hwnd(self.hwnd);
+            let prev = std::mem::take(&mut self.prev_fg_hwnd);
+            let drop_tm = std::mem::take(&mut self.temp_topmost);
+            hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
         }
     }
 
@@ -466,6 +481,15 @@ impl MonovpnApp {
 
         for action in actions {
             match action {
+                TrayAction::ToggleWindow => {
+                    let currently_open = self.was_visible && is_window_visible(self.hwnd);
+                    if currently_open {
+                        self.set_visible(ctx, false);
+                    } else {
+                        show_signal = true;
+                        self.visible.store(true, Ordering::Relaxed);
+                    }
+                }
                 TrayAction::ShowWindow => {
                     show_signal = true;
                     self.visible.store(true, Ordering::Relaxed);
@@ -876,7 +900,7 @@ fn spawn_instance_watcher(
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         while !app_stop.load(Ordering::Relaxed) && !watcher_stop.load(Ordering::SeqCst) {
-            if guard.wait_show_requested(200) {
+            if guard.wait_show_until_signaled() {
                 if app_stop.load(Ordering::Relaxed) || watcher_stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -884,6 +908,8 @@ fn spawn_instance_watcher(
                 show_requested.store(true, Ordering::SeqCst);
                 wake_hidden_hwnd(hwnd);
                 ctx.request_repaint();
+            } else {
+                break;
             }
         }
     })
@@ -892,6 +918,7 @@ fn spawn_instance_watcher(
 impl eframe::App for MonovpnApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.release_instance_guard();
+        notify_hotkey_listener(true);
         self.ctrl.shutdown();
         emergency_reset_system_proxy();
     }
@@ -938,60 +965,39 @@ impl eframe::App for MonovpnApp {
                 self.pending_reveal = true;
                 self.dwm_applied = false;
             } else if !is_vis && self.was_visible {
-                self.was_visible = false;
-                self.pending_reveal = false;
-                self.repaint_burst = 0;
-                hide_hwnd(self.hwnd);
+                self.set_visible(ctx, false);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style_for_theme(
-                    self.hwnd,
-                    self.theme.tokens.is_dark,
-                    self.theme.tokens.border_colorref(),
-                );
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 3;
             } else if show_signal && is_vis {
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, false);
-                apply_dwm_style_for_theme(
-                    self.hwnd,
-                    self.theme.tokens.is_dark,
-                    self.theme.tokens.border_colorref(),
-                );
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 2;
             }
         }
 
-        // eframe 0.29 always calls window.set_visible(true) right after Frame 0.
-        // Always paint full UI on Frame 0 (even when --minimized, parked offscreen) so
-        // the GL swapchain is immediately valid and never solid black.
+        // Frame 0 renders once offscreen (with active=false when --minimized); Frame 1 hides via hide_hwnd
+        // so winit's internal VISIBLE flag stays synced (prevents taskbar-minimize vanish bug).
         let mut force_render_frame = false;
         if self.startup_stage == 0 {
             force_render_frame = true;
+            self.startup_stage = 1;
             if self.hide_after_first_frame {
-                self.startup_stage = 2;
-                self.hide_after_first_frame = false;
                 self.was_visible = false;
                 self.visible.store(false, Ordering::Relaxed);
                 is_vis = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            } else {
-                self.startup_stage = 1;
-                ctx.request_repaint();
             }
+            ctx.request_repaint();
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
-            show_hwnd_on_cursor_monitor(self.hwnd, false);
-            apply_dwm_style_for_theme(
-                self.hwnd,
-                self.theme.tokens.is_dark,
-                self.theme.tokens.border_colorref(),
-            );
-            self.dwm_applied = true;
+            if self.hide_after_first_frame {
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.visible.store(false, Ordering::Relaxed);
+                hide_hwnd(self.hwnd);
+                return;
+            }
+            self.reveal_now(ctx);
             self.was_visible = true;
             self.repaint_burst = 2;
         }
@@ -2947,6 +2953,7 @@ impl MonovpnApp {
                 {
                     self.hotkey_enabled_flag
                         .store(cfg.settings.hotkey_enabled, Ordering::Relaxed);
+                    notify_hotkey_listener(false);
                     cfg.save();
                 }
             }
@@ -2968,6 +2975,7 @@ impl MonovpnApp {
                                     cfg.settings.auto_connect = true;
                                     cfg.settings.hotkey_enabled = true;
                                     self.hotkey_enabled_flag.store(true, Ordering::Relaxed);
+                                    notify_hotkey_listener(false);
                                     cfg.save();
                                 }
                                 self.show_toast(

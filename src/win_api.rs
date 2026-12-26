@@ -4,16 +4,19 @@ use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use mono_core::win::{
-    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd, is_window_visible,
-    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, show_hwnd_on_cursor_monitor,
-    spawn_hidden_poll_guard, to_wide, wake_hidden_hwnd,
+    apply_dwm_style_for_theme, get_system_dpi, hide_hwnd, hide_window_and_restore_focus,
+    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor,
+    show_window_fullscreen_aware, to_wide, wake_hidden_hwnd, MonitorTarget, RevealOptions,
+    WindowAnchor,
 };
+
+static HOTKEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 static NO_TRAY_CLI: OnceLock<bool> = OnceLock::new();
 static SYSTEM_PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -93,19 +96,20 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
-    EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenEventW, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
+    EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    RegisterClassW, UnregisterClassW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PM_REMOVE, SW_SHOW, WM_ENDSESSION, WM_HOTKEY,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, UnregisterClassW, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SW_SHOW,
+    WM_APP, WM_ENDSESSION, WM_HOTKEY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 pub fn append_app_log(msg: &str) {
@@ -785,12 +789,11 @@ impl SingleInstanceGuard {
         }
     }
 
-    pub fn wait_show_requested(&self, timeout_ms: u32) -> bool {
+    pub fn wait_show_until_signaled(&self) -> bool {
         if self.show_event.is_null() {
-            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
             return false;
         }
-        unsafe { WaitForSingleObject(self.show_event, timeout_ms) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.show_event, INFINITE) == WAIT_OBJECT_0 }
     }
 
     pub fn signal_waiter(&self) {
@@ -1421,6 +1424,24 @@ unsafe extern "system" fn session_wnd_proc(
     }
 }
 
+const WM_APP_SYNC_HOTKEY: u32 = WM_APP + 51;
+const HOTKEY_RETRY_TIMER_ID: usize = 7;
+
+/// Wakes the blocking hotkey thread so it immediately applies `hotkey_enabled` or exits.
+pub fn notify_hotkey_listener(quit: bool) {
+    let tid = HOTKEY_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(
+                tid,
+                if quit { WM_QUIT } else { WM_APP_SYNC_HOTKEY },
+                0,
+                0,
+            );
+        }
+    }
+}
+
 pub fn spawn_hotkey_listener(
     tx: Sender<()>,
     stop: Arc<AtomicBool>,
@@ -1428,8 +1449,10 @@ pub fn spawn_hotkey_listener(
     hwnd: isize,
 ) {
     std::thread::spawn(move || unsafe {
-        // Hidden top-level window on this message-pumping thread so Windows logoff/shutdown
-        // delivers WM_ENDSESSION and resets the system proxy reliably.
+        HOTKEY_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+
+        // Hidden top-level window on this blocking GetMessageW thread so Windows logoff/shutdown
+        // delivers WM_ENDSESSION and resets the system proxy reliably — strictly 0 wakeups/sec in idle.
         let class_name = to_wide("MonovpnSessionHelperClass");
         let wc = WNDCLASSW {
             style: 0,
@@ -1464,69 +1487,81 @@ pub fn spawn_hotkey_listener(
         };
 
         let mut registered = false;
-        let mut last_attempt: Option<Instant> = None;
-        let mut backoff = Duration::from_secs(2);
+        let mut backoff_ms: u32 = 2000;
         let mut logged_failure = false;
-        let mut msg: MSG = std::mem::zeroed();
-        while !stop.load(Ordering::Relaxed) {
+
+        let sync_reg = |reg: &mut bool, bo_ms: &mut u32, logged: &mut bool| {
             let want = enabled.load(Ordering::Relaxed);
-            if want && !registered {
-                let due = last_attempt
-                    .map(|t| t.elapsed() >= backoff)
-                    .unwrap_or(true);
-                if due {
-                    last_attempt = Some(Instant::now());
-                    if RegisterHotKey(
-                        std::ptr::null_mut(),
-                        1,
-                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                        b'V' as u32,
-                    ) != 0
-                    {
-                        registered = true;
-                        backoff = Duration::from_secs(2);
-                        logged_failure = false;
-                    } else {
-                        if !logged_failure {
-                            let err = GetLastError();
-                            append_app_log(&format!(
-                                "RegisterHotKey(Ctrl+Alt+V) failed (err={}); retrying with backoff",
-                                err
-                            ));
-                            logged_failure = true;
-                        }
-                        backoff = (backoff * 2).min(Duration::from_secs(60));
+            if want && !*reg {
+                if RegisterHotKey(
+                    std::ptr::null_mut(),
+                    1,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    b'V' as u32,
+                ) != 0
+                {
+                    *reg = true;
+                    *bo_ms = 2000;
+                    *logged = false;
+                    if !helper_hwnd.is_null() {
+                        KillTimer(helper_hwnd, HOTKEY_RETRY_TIMER_ID);
                     }
+                } else {
+                    if !*logged {
+                        let err = GetLastError();
+                        append_app_log(&format!(
+                            "RegisterHotKey(Ctrl+Alt+V) failed (err={}); retrying with backoff",
+                            err
+                        ));
+                        *logged = true;
+                    }
+                    if !helper_hwnd.is_null() {
+                        SetTimer(helper_hwnd, HOTKEY_RETRY_TIMER_ID, *bo_ms, None);
+                    }
+                    *bo_ms = (*bo_ms).saturating_mul(2).min(60_000);
                 }
             } else if !want {
-                if registered {
+                if *reg {
                     UnregisterHotKey(std::ptr::null_mut(), 1);
-                    registered = false;
+                    *reg = false;
                 }
-                last_attempt = None;
-                backoff = Duration::from_secs(2);
-                logged_failure = false;
+                if !helper_hwnd.is_null() {
+                    KillTimer(helper_hwnd, HOTKEY_RETRY_TIMER_ID);
+                }
+                *bo_ms = 2000;
+                *logged = false;
             }
+        };
 
-            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if msg.message == WM_HOTKEY && msg.wParam == 1 {
-                    let _ = tx.send(());
-                    wake_hidden_hwnd(hwnd);
-                } else {
-                    DispatchMessageW(&msg);
-                }
+        sync_reg(&mut registered, &mut backoff_ms, &mut logged_failure);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while !stop.load(Ordering::Relaxed) && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
+        {
+            if msg.message == WM_HOTKEY && msg.wParam == 1 {
+                let _ = tx.send(());
+                wake_hidden_hwnd(hwnd);
+            } else if msg.message == WM_APP_SYNC_HOTKEY
+                || (msg.message == WM_TIMER && msg.wParam == HOTKEY_RETRY_TIMER_ID)
+            {
+                sync_reg(&mut registered, &mut backoff_ms, &mut logged_failure);
+            } else {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            std::thread::sleep(Duration::from_millis(60));
         }
+
         if registered {
             UnregisterHotKey(std::ptr::null_mut(), 1);
         }
         if !helper_hwnd.is_null() {
+            KillTimer(helper_hwnd, HOTKEY_RETRY_TIMER_ID);
             DestroyWindow(helper_hwnd);
         }
         if class_atom != 0 {
             UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
         }
+        HOTKEY_THREAD_ID.store(0, Ordering::SeqCst);
     });
 }
 

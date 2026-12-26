@@ -30,6 +30,8 @@ fn main() -> eframe::Result<()> {
     }
 
     mono_core::updater::cleanup_old_update_files();
+    mono_core::win::enable_per_monitor_dpi();
+    mono_core::win::allow_taskbar_created_message();
 
     std::panic::set_hook(Box::new(|info| {
         emergency_reset_system_proxy();
@@ -98,6 +100,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([720.0, 520.0])
             .with_decorations(false)
             .with_transparent(false)
+            .with_active(!start_minimized)
             .with_visible(false),
         ..Default::default()
     };
