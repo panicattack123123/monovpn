@@ -68,6 +68,8 @@ pub struct MonovpnApp {
     ctrl: Arc<VpnController>,
     instance_guard: Option<Arc<SingleInstanceGuard>>,
     _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    _tray_sync_watcher: Option<mono_core::win::ChildTraySyncWatcher>,
+    tray_sync_dirty: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     watcher_stop: Arc<AtomicBool>,
     watcher_thread: Option<std::thread::JoinHandle<()>>,
@@ -185,7 +187,8 @@ impl MonovpnApp {
                 true,
             ));
 
-        let tray = if crate::win_api::should_hide_tray() {
+        let initial_hide_tray = crate::win_api::should_hide_tray();
+        let tray = if initial_hide_tray {
             None
         } else {
             AppTray::new(
@@ -197,6 +200,16 @@ impl MonovpnApp {
             )
             .ok()
         };
+        let tray_sync_dirty = Arc::new(AtomicBool::new(false));
+        let _tray_sync_watcher = mono_core::win::ChildTraySyncWatcher::spawn(initial_hide_tray, {
+            let dirty = tray_sync_dirty.clone();
+            let ctx_t = cc.egui_ctx.clone();
+            move |_hide| {
+                dirty.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_t.request_repaint();
+            }
+        });
         let guard = Arc::new(instance_guard);
         let watcher_stop = Arc::new(AtomicBool::new(false));
         let watcher_thread = Some(spawn_instance_watcher(
@@ -254,6 +267,8 @@ impl MonovpnApp {
             ctrl,
             instance_guard: Some(guard),
             _shutdown_listener,
+            _tray_sync_watcher,
+            tray_sync_dirty,
             shutdown_requested,
             watcher_stop,
             watcher_thread,
@@ -281,7 +296,7 @@ impl MonovpnApp {
             last_tray_update: Instant::now() - Duration::from_secs(5),
             last_tray_retry: Instant::now(),
             last_hide_tray_check: Instant::now(),
-            hide_tray_cached: crate::win_api::should_hide_tray(),
+            hide_tray_cached: initial_hide_tray,
             last_tray_state_tag: 255,
             hotkey_rx,
             hotkey_enabled_flag,
@@ -594,7 +609,8 @@ impl MonovpnApp {
             }
         }
 
-        if self.last_hide_tray_check.elapsed() >= Duration::from_secs(1) {
+        let tray_dirty = self.tray_sync_dirty.swap(false, Ordering::AcqRel);
+        if tray_dirty || self.last_hide_tray_check.elapsed() >= Duration::from_secs(1) {
             self.last_hide_tray_check = Instant::now();
             self.hide_tray_cached = crate::win_api::should_hide_tray();
         }
@@ -603,7 +619,9 @@ impl MonovpnApp {
             if self.tray.is_some() {
                 self.tray = None;
             }
-        } else if self.tray.is_none() && self.last_tray_retry.elapsed() >= Duration::from_secs(2) {
+        } else if self.tray.is_none()
+            && (tray_dirty || self.last_tray_retry.elapsed() >= Duration::from_secs(2))
+        {
             self.last_tray_retry = Instant::now();
             let (mode, routing) = self
                 .ctrl

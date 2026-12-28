@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use mono_core::win::{
@@ -18,7 +18,6 @@ pub use mono_core::win::{
 
 static HOTKEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
-static NO_TRAY_CLI: OnceLock<bool> = OnceLock::new();
 static SYSTEM_PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 static POWER_RESUME_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -33,24 +32,7 @@ pub fn network_change_seq() -> u64 {
 }
 
 pub fn should_hide_tray() -> bool {
-    let cli_flag = *NO_TRAY_CLI.get_or_init(|| std::env::args().any(|a| a == "--no-tray"));
-    if cli_flag {
-        return true;
-    }
-    unsafe {
-        let name = to_wide("Local\\monohub_hide_child_trays");
-        let h = windows_sys::Win32::System::Threading::OpenMutexW(
-            0x0010_0000,
-            0,
-            name.as_ptr(),
-        );
-        if !h.is_null() {
-            let _ = CloseHandle(h);
-            true
-        } else {
-            GetLastError() == ERROR_ACCESS_DENIED
-        }
-    }
+    mono_core::win::should_hide_child_tray()
 }
 
 pub fn emergency_reset_system_proxy() {
@@ -1229,6 +1211,14 @@ fn build_autostart_task_xml(exe: &str, exe_dir: &str, run_level: &str) -> Vec<u8
         out.extend_from_slice(&u.to_le_bytes());
     }
     out
+}
+
+/// Removes any duplicate `HKCU\...\Run\Monovpn` registry entry whenever the elevated
+/// `MonovpnAutostart` Scheduled Task is present (prevents double launch at logon).
+pub fn reconcile_autostart_no_duplicates() {
+    if is_task_autostart_enabled() && is_registry_autostart_enabled() {
+        let _ = set_registry_autostart(false);
+    }
 }
 
 pub fn set_autostart(enable: bool, elevated: bool) -> Result<(), String> {

@@ -1628,7 +1628,7 @@ dependencies = [
 [[package]]
 name = "mono-core"
 version = "0.3.0"
-source = "git+https://github.com/panicattack123123/mono-core.git#73eabfd097f20fe87c4c16c83e4e00a4d83f48d8"
+source = "git+https://github.com/panicattack123123/mono-core.git#cf7773d30d4006eae06c65bfe5b5e3842605a8e1"
 dependencies = [
  "egui",
  "serde",

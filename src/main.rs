@@ -56,6 +56,8 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    win_api::reconcile_autostart_no_duplicates();
+
     let cfg = AppConfig::load();
 
     // Auto-elevate manual GUI launches when TUN mode is configured
