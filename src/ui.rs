@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::model::{
     format_bytes, format_speed, format_timestamp_date, format_uptime, new_uid,
-    normalize_and_validate_rule, AppConfig, ConnectionState, RoutingPreset, RoutingRule,
+    normalize_and_validate_rule, AppConfig, ConnectionState, Language, RoutingPreset, RoutingRule,
     RuleAction, RuleTarget, SubscriptionInfo, TelemetrySnapshot, VpnMode,
 };
 use crate::parser::{parse_subscription_body, parse_uri};
@@ -1126,9 +1126,25 @@ impl eframe::App for MonovpnApp {
     }
 }
 
+fn tr<'a>(lang: Language, ru: &'a str, en: &'a str) -> &'a str {
+    match lang {
+        Language::Ru => ru,
+        Language::En => en,
+    }
+}
+
 impl MonovpnApp {
+    fn current_lang(&self) -> Language {
+        self.ctrl
+            .config
+            .lock()
+            .map(|c| c.settings.language)
+            .unwrap_or(Language::Ru)
+    }
+
     fn render_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, tel: &TelemetrySnapshot) {
         let th = self.theme.tokens;
+        let lang = self.current_lang();
         let header_height = 48.0;
         let (header_rect, header_resp) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), header_height),
@@ -1155,17 +1171,18 @@ impl MonovpnApp {
 
         child_ui.add_space(10.0);
 
-        let cfg_mode = self
+        let (cfg_mode, hotkey_on) = self
             .ctrl
             .config
             .lock()
-            .map(|c| c.settings.mode)
-            .unwrap_or(VpnMode::Tun);
+            .map(|c| (c.settings.mode, c.settings.hotkey_enabled))
+            .unwrap_or((VpnMode::Tun, true));
         let mode = match tel.state {
             ConnectionState::Connected | ConnectionState::Connecting => tel.active_mode,
             _ => cfg_mode,
         };
 
+        let is_connected = matches!(tel.state, ConnectionState::Connected);
         let (dot_col, status_txt) = match &tel.state {
             ConnectionState::Connected => (th.ok, format!("{} · ON", mode.short_label())),
             ConnectionState::Connecting => (th.warn, format!("{} · ...", mode.short_label())),
@@ -1173,9 +1190,24 @@ impl MonovpnApp {
             ConnectionState::Disconnected => (th.muted, mode.short_label().to_string()),
         };
 
+        let pill_fill = if is_connected {
+            Color32::from_rgba_unmultiplied(th.ok.r(), th.ok.g(), th.ok.b(), 26)
+        } else {
+            th.elevated
+        };
+        let pill_stroke = if is_connected {
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(th.ok.r(), th.ok.g(), th.ok.b(), 90),
+            )
+        } else {
+            Stroke::new(1.0_f32, th.border)
+        };
+        let pill_text_col = if is_connected { th.ok } else { th.muted };
+
         Frame::none()
-            .fill(th.elevated)
-            .stroke(Stroke::new(1.0_f32, th.border))
+            .fill(pill_fill)
+            .stroke(pill_stroke)
             .rounding(Rounding::same(6.0))
             .inner_margin(Margin::symmetric(8.0, 3.0))
             .show(&mut child_ui, |ui| {
@@ -1186,7 +1218,7 @@ impl MonovpnApp {
                     ui.label(
                         RichText::new(status_txt)
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(th.muted),
+                            .color(pill_text_col),
                     );
                 });
             });
@@ -1194,11 +1226,11 @@ impl MonovpnApp {
         child_ui.add_space(10.0);
 
         let tabs = [
-            (Tab::Overview, "Обзор"),
-            (Tab::Servers, "Серверы"),
-            (Tab::Traffic, "Трафик"),
-            (Tab::Routing, "Роутинг"),
-            (Tab::Settings, "Настройки"),
+            (Tab::Overview, tr(lang, "Обзор", "Overview")),
+            (Tab::Servers, tr(lang, "Серверы", "Servers")),
+            (Tab::Traffic, tr(lang, "Трафик", "Traffic")),
+            (Tab::Routing, tr(lang, "Роутинг", "Routing")),
+            (Tab::Settings, tr(lang, "Настройки", "Settings")),
         ];
 
         for (tab, label) in tabs {
@@ -1217,13 +1249,40 @@ impl MonovpnApp {
 
         child_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if header_icon_btn(ui, "×", "Свернуть в трей").clicked() {
+            if header_icon_btn(
+                ui,
+                "×",
+                tr(lang, "Свернуть в трей", "Minimize to tray"),
+            )
+            .clicked()
+            {
                 self.set_visible(ctx, false);
             }
-            if header_icon_btn(ui, "—", "Свернуть в панель задач").clicked() {
+            if header_icon_btn(
+                ui,
+                "—",
+                tr(lang, "Свернуть в панель задач", "Minimize"),
+            )
+            .clicked()
+            {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
             update_badge_interactive(ui, &self.updater, true, 24.0);
+            if hotkey_on {
+                ui.add_space(6.0);
+                Frame::none()
+                    .fill(th.elevated)
+                    .stroke(Stroke::new(1.0_f32, th.border))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::symmetric(8.0, 3.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Ctrl+Alt+V")
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(th.muted),
+                        );
+                    });
+            }
         });
     }
 
@@ -1234,6 +1293,7 @@ impl MonovpnApp {
         tel: &TelemetrySnapshot,
     ) {
         let th = self.theme.tokens;
+        let lang = self.current_lang();
         let cfg = self
             .ctrl
             .config
@@ -1246,7 +1306,7 @@ impl MonovpnApp {
             // Dedicated top bar for TUN / System Proxy switcher so it can never be pushed off-screen
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("ПОДКЛЮЧЕНИЕ")
+                    RichText::new(tr(lang, "ПОДКЛЮЧЕНИЕ", "CONNECTION"))
                         .size(10.5)
                         .color(th.muted)
                         .strong(),
@@ -1255,7 +1315,7 @@ impl MonovpnApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if small_pill_btn(
                         ui,
-                        "Системный прокси",
+                        tr(lang, "Системный прокси", "System Proxy"),
                         cfg.settings.mode == VpnMode::SystemProxy,
                     )
                     .clicked()
@@ -1275,11 +1335,11 @@ impl MonovpnApp {
                 let is_connected = matches!(tel.state, ConnectionState::Connected);
                 let is_connecting = matches!(tel.state, ConnectionState::Connecting);
                 let btn_label = if is_connected {
-                    "Отключить"
+                    tr(lang, "Отключить", "Disconnect")
                 } else if is_connecting {
-                    "Подключение..."
+                    tr(lang, "Подключение...", "Connecting...")
                 } else {
-                    "Подключить"
+                    tr(lang, "Подключить", "Connect")
                 };
 
                 let btn_fill = if is_connected { th.elevated } else { th.accent };
@@ -1298,8 +1358,6 @@ impl MonovpnApp {
                 .rounding(Rounding::same(th.radius_control))
                 .min_size(Vec2::new(148.0, 44.0));
 
-                // horizontal_top uses cross_align=Min, which pushes egui::Button labels to the top;
-                // wrap the button in a centered layout so its label stays vertically & horizontally centered.
                 let clicked = ui
                     .allocate_ui_with_layout(
                         Vec2::new(148.0, 44.0),
@@ -1346,22 +1404,64 @@ impl MonovpnApp {
                                     badge_pill(ui, &srv.security);
                                 }
                                 if let Some(ms) = srv.ping_ms {
-                                    badge_pill(ui, &format!("{} мс", ms));
+                                    let ping_txt = match lang {
+                                        Language::Ru => format!("{} мс", ms),
+                                        Language::En => format!("{} ms", ms),
+                                    };
+                                    Frame::none()
+                                        .fill(Color32::from_rgba_unmultiplied(
+                                            th.ok.r(),
+                                            th.ok.g(),
+                                            th.ok.b(),
+                                            26,
+                                        ))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            Color32::from_rgba_unmultiplied(
+                                                th.ok.r(),
+                                                th.ok.g(),
+                                                th.ok.b(),
+                                                90,
+                                            ),
+                                        ))
+                                        .rounding(Rounding::same(5.0))
+                                        .inner_margin(Margin::symmetric(6.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(ping_txt)
+                                                    .font(FontId::new(
+                                                        10.5,
+                                                        FontFamily::Monospace,
+                                                    ))
+                                                    .color(th.ok),
+                                            );
+                                        });
                                 }
                             });
                             ui.add_space(3.0);
                             let sub_text = match &tel.state {
                                 ConnectionState::Connected => format!(
-                                    "Подключено · {}:{} · {}",
+                                    "{} · {}:{} · {}",
+                                    tr(lang, "Подключено", "Connected"),
                                     srv.server,
                                     srv.port,
-                                    cfg.settings.routing_preset.label()
+                                    cfg.settings.routing_preset.label_lang(lang)
                                 ),
-                                ConnectionState::Connecting => "Запуск ядра sing-box...".to_string(),
-                                ConnectionState::Error(e) => format!("Ошибка: {}", e),
-                                ConnectionState::Disconnected => {
-                                    format!("Готов · {}:{}", srv.server, srv.port)
+                                ConnectionState::Connecting => tr(
+                                    lang,
+                                    "Запуск ядра sing-box...",
+                                    "Starting sing-box core...",
+                                )
+                                .to_string(),
+                                ConnectionState::Error(e) => {
+                                    format!("{}: {}", tr(lang, "Ошибка", "Error"), e)
                                 }
+                                ConnectionState::Disconnected => format!(
+                                    "{} · {}:{}",
+                                    tr(lang, "Готов", "Ready"),
+                                    srv.server,
+                                    srv.port
+                                ),
                             };
                             let sub_col = if matches!(tel.state, ConnectionState::Error(_)) {
                                 th.danger
@@ -1375,30 +1475,60 @@ impl MonovpnApp {
                             if matches!(tel.state, ConnectionState::Connected) {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
+                                    let is_ok = tel.proxy_delay_ms.is_some()
+                                        && !tel.proxy_delay_testing;
                                     let delay_txt = if tel.proxy_delay_testing {
-                                        "VPN-тест: проверка…".to_string()
+                                        tr(
+                                            lang,
+                                            "VPN-тест: проверка…",
+                                            "VPN probe: testing…",
+                                        )
+                                        .to_string()
                                     } else {
                                         match (tel.proxy_delay_ms, &tel.proxy_delay_error) {
-                                            (Some(ms), _) => format!("VPN-тест: {} мс (OK)", ms),
-                                            (None, Some(err)) => format!("VPN-тест: {}", err),
-                                            (None, None) => "VPN-тест: —".to_string(),
+                                            (Some(ms), _) => match lang {
+                                                Language::Ru => format!("VPN-тест: {} мс (OK)", ms),
+                                                Language::En => format!("VPN probe: {} ms (OK)", ms),
+                                            },
+                                            (None, Some(err)) => format!(
+                                                "{}: {}",
+                                                tr(lang, "VPN-тест", "VPN probe"),
+                                                err
+                                            ),
+                                            (None, None) => {
+                                                tr(lang, "VPN-тест: —", "VPN probe: —").to_string()
+                                            }
                                         }
                                     };
-                                    let badge_max_w = (ui.available_width() - 96.0).max(110.0);
-                                    badge_pill_truncated(
+                                    if is_ok {
+                                        ui.label(
+                                            RichText::new(delay_txt)
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(th.ok),
+                                        );
+                                    } else {
+                                        let badge_max_w = (ui.available_width() - 96.0).max(110.0);
+                                        badge_pill_truncated(
+                                            ui,
+                                            &delay_txt,
+                                            badge_max_w,
+                                            tel.proxy_delay_detail.as_deref(),
+                                        );
+                                    }
+                                    if small_pill_btn(
                                         ui,
-                                        &delay_txt,
-                                        badge_max_w,
-                                        tel.proxy_delay_detail.as_deref(),
-                                    );
-                                    if small_pill_btn(ui, "Тест VPN", false).clicked() {
+                                        tr(lang, "Тест VPN", "Test VPN"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
                                         self.ctrl.send(ControllerCmd::TestProxyDelay);
                                     }
                                 });
                             }
                         } else {
                             ui.label(
-                                RichText::new("Сервер не выбран")
+                                RichText::new(tr(lang, "Сервер не выбран", "No server selected"))
                                     .size(15.0)
                                     .color(th.text)
                                     .strong(),
@@ -1406,11 +1536,17 @@ impl MonovpnApp {
                             ui.add_space(3.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new("Добавьте подписку или ключ во вкладке Серверы")
-                                        .size(12.0)
-                                        .color(th.muted),
+                                    RichText::new(tr(
+                                        lang,
+                                        "Добавьте подписку или ключ во вкладке Серверы",
+                                        "Add a subscription or key in the Servers tab",
+                                    ))
+                                    .size(12.0)
+                                    .color(th.muted),
                                 );
-                                if small_pill_btn(ui, "Перейти →", false).clicked() {
+                                if small_pill_btn(ui, tr(lang, "Перейти →", "Go →"), false)
+                                    .clicked()
+                                {
                                     self.tab = Tab::Servers;
                                 }
                             });
@@ -1442,16 +1578,26 @@ impl MonovpnApp {
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("Выбран режим «Только свои правила», но нет правил для VPN — весь трафик идёт напрямую")
-                                                .size(11.5)
-                                                .color(th.text),
+                                            RichText::new(tr(
+                                                lang,
+                                                "Выбран режим «Только свои правила», но нет правил для VPN — весь трафик идёт напрямую",
+                                                "Custom Rules mode is active, but no VPN rules exist — all traffic goes direct",
+                                            ))
+                                            .size(11.5)
+                                            .color(th.text),
                                         )
                                         .wrap(),
                                     );
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_pill_btn(ui, "Включить «РФ и локалка»", true).clicked() {
+                                if small_pill_btn(
+                                    ui,
+                                    tr(lang, "Включить «РФ и локалка»", "Enable Smart Split"),
+                                    true,
+                                )
+                                .clicked()
+                                {
                                     if let Ok(mut c) = self.ctrl.config.lock() {
                                         c.settings.routing_preset = RoutingPreset::BypassRuAndLan;
                                         c.save();
@@ -1459,7 +1605,11 @@ impl MonovpnApp {
                                     if matches!(tel.state, ConnectionState::Connected) {
                                         self.ctrl.send(ControllerCmd::Reconnect);
                                     }
-                                    self.show_toast("Включён режим «РФ и локалка напрямую»");
+                                    self.show_toast(tr(
+                                        lang,
+                                        "Включён режим «РФ и локалка напрямую»",
+                                        "Smart Split Routing enabled",
+                                    ));
                                 }
                             });
                         });
@@ -1483,16 +1633,26 @@ impl MonovpnApp {
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("Для режима TUN нужны права администратора (или переключитесь на Системный прокси)")
-                                                .size(11.5)
-                                                .color(th.muted),
+                                            RichText::new(tr(
+                                                lang,
+                                                "Для режима TUN нужны права администратора (или переключитесь на Системный прокси)",
+                                                "TUN mode requires administrator privileges (or switch to System Proxy)",
+                                            ))
+                                            .size(11.5)
+                                            .color(th.muted),
                                         )
                                         .wrap(),
                                     );
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_pill_btn(ui, "Запустить от админа", true).clicked() {
+                                if small_pill_btn(
+                                    ui,
+                                    tr(lang, "Запустить от админа", "Relaunch as Admin"),
+                                    true,
+                                )
+                                .clicked()
+                                {
                                     self.relaunch_elevated(ctx);
                                 }
                             });
@@ -1524,7 +1684,13 @@ impl MonovpnApp {
                                 let exp = sub
                                     .expire_timestamp
                                     .filter(|&ts| ts > 0)
-                                    .map(|ts| format!(" · до {}", format_timestamp_date(ts)))
+                                    .map(|ts| {
+                                        format!(
+                                            " · {} {}",
+                                            tr(lang, "до", "until"),
+                                            format_timestamp_date(ts)
+                                        )
+                                    })
                                     .unwrap_or_default();
                                 ui.label(
                                     RichText::new(format!(
@@ -1555,9 +1721,13 @@ impl MonovpnApp {
             .map(|i| i.elapsed().as_secs())
             .unwrap_or(0);
         let total_session = tel.session_down.saturating_add(tel.session_up);
-        let active_mode_label = match tel.state {
-            ConnectionState::Connected | ConnectionState::Connecting => tel.active_mode.label(),
-            _ => cfg.settings.mode.label(),
+        let active_mode_val = match tel.state {
+            ConnectionState::Connected | ConnectionState::Connecting => tel.active_mode,
+            _ => cfg.settings.mode,
+        };
+        let active_mode_label = match lang {
+            Language::Ru => format!("режим {}", active_mode_val.short_label()),
+            Language::En => format!("{} mode", active_mode_val.short_label()),
         };
 
         ui.horizontal(|ui| {
@@ -1565,14 +1735,14 @@ impl MonovpnApp {
             kpi_card(
                 ui,
                 card_w,
-                "СКОРОСТЬ",
+                tr(lang, "СКОРОСТЬ", "SPEED"),
                 &format!("↓ {}", format_speed(tel.down_bps)),
                 &format!("↑ {}", format_speed(tel.up_bps)),
             );
             kpi_card(
                 ui,
                 card_w,
-                "ЗА СЕССИЮ",
+                tr(lang, "ЗА СЕССИЮ", "SESSION"),
                 &format_bytes(total_session),
                 &format!(
                     "↓ {} · ↑ {}",
@@ -1583,16 +1753,25 @@ impl MonovpnApp {
             kpi_card(
                 ui,
                 card_w,
-                "СОЕДИНЕНИЯ",
+                tr(lang, "СОЕДИНЕНИЯ", "CONNECTIONS"),
                 &tel.active_connections.len().to_string(),
-                &format!("приложений: {}", tel.app_stats.len()),
+                &match lang {
+                    Language::Ru => format!("приложений: {}", tel.app_stats.len()),
+                    Language::En => format!("{} active apps", tel.app_stats.len()),
+                },
             );
             let uptime_str = if matches!(tel.state, ConnectionState::Connected) {
                 format_uptime(uptime_secs)
             } else {
                 "—".to_string()
             };
-            kpi_card(ui, card_w, "АПТАЙМ", &uptime_str, active_mode_label);
+            kpi_card(
+                ui,
+                card_w,
+                tr(lang, "АПТАЙМ", "UPTIME"),
+                &uptime_str,
+                &active_mode_label,
+            );
         });
 
         ui.add_space(12.0);
@@ -1607,16 +1786,24 @@ impl MonovpnApp {
                 .unwrap_or(0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("СКОРОСТЬ ЗА ПОСЛЕДНИЕ 60 СЕК")
-                        .size(10.5)
-                        .color(th.muted)
-                        .strong(),
+                    RichText::new(tr(
+                        lang,
+                        "СКОРОСТЬ · ПОСЛЕДНИЕ 60 СЕКУНД",
+                        "SPEED · LAST 60 SECONDS",
+                    ))
+                    .size(10.5)
+                    .color(th.muted)
+                    .strong(),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("пик: {}", format_speed(peak_bps)))
-                            .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(th.muted),
+                        RichText::new(format!(
+                            "{}: {}",
+                            tr(lang, "пик", "peak"),
+                            format_speed(peak_bps)
+                        ))
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(th.muted),
                     );
                 });
             });
@@ -1626,121 +1813,180 @@ impl MonovpnApp {
 
         ui.add_space(12.0);
 
-        // Traffic distribution bar (Proxy vs Direct)
-        glass_card(ui, |ui| {
-            let p_bytes = tel.proxy_bytes_total;
-            let d_bytes = tel.direct_bytes_total;
-            let sum = p_bytes.saturating_add(d_bytes);
-            let (p_pct, d_pct) = if sum > 0 {
-                let pp = ((p_bytes as f64 / sum as f64) * 100.0).round() as u64;
-                (pp, 100u64.saturating_sub(pp))
-            } else {
-                (0, 0)
-            };
+        // Bottom 2-column row: TOP APPS NOW (left ~64%) | TRAFFIC SPLIT (right ~36%)
+        let total_w = ui.available_width();
+        let left_w = ((total_w - gap) * 0.64).max(260.0);
+        let right_w = (total_w - gap - left_w).max(180.0);
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("РАСПРЕДЕЛЕНИЕ ТРАФИКА")
-                        .size(10.5)
-                        .color(th.muted)
-                        .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Proxy {}% ({}) · Direct {}% ({})",
-                            p_pct,
-                            format_bytes(p_bytes),
-                            d_pct,
-                            format_bytes(d_bytes)
-                        ))
-                        .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(th.muted),
-                    );
-                });
-            });
-            ui.add_space(8.0);
-            render_split_bar(ui, p_bytes, d_bytes);
-        });
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
 
-        ui.add_space(12.0);
-
-        // Top apps right now
-        glass_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("ТОП ПРИЛОЖЕНИЙ СЕЙЧАС")
-                        .size(10.5)
-                        .color(th.muted)
-                        .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_pill_btn(ui, "Весь трафик →", false).clicked() {
-                        self.tab = Tab::Traffic;
-                    }
-                });
-            });
-            ui.add_space(10.0);
-
-            if tel.app_stats.is_empty() {
-                ui.label(
-                    RichText::new("Подключите VPN, чтобы видеть куда уходит трафик по приложениям")
-                        .size(12.0)
-                        .color(th.muted),
-                );
-            } else {
-                let max_bytes = tel
-                    .app_stats
-                    .iter()
-                    .map(|a| a.total())
-                    .max()
-                    .unwrap_or(1)
-                    .max(1);
-                for (idx, app) in tel.app_stats.iter().take(5).enumerate() {
-                    if idx > 0 {
-                        ui.add_space(8.0);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{:02}", idx + 1))
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(th.muted),
-                        );
-                        let mut reserve = 90.0;
-                        if app.proxy_bytes > 0 {
-                            reserve += 110.0;
-                        }
-                        if app.direct_bytes > 0 {
-                            reserve += 115.0;
-                        }
-                        let name_max_w = (ui.available_width() - reserve).max(90.0);
-                        truncated_label_capped(
-                            ui,
-                            &app.exe_name,
-                            RichText::new(&app.exe_name).size(13.0).color(th.text),
-                            FontId::new(13.0, FontFamily::Proportional),
-                            name_max_w,
-                            None,
-                        );
-                        if app.proxy_bytes > 0 {
-                            badge_pill(ui, &format!("PROXY {}", format_bytes(app.proxy_bytes)));
-                        }
-                        if app.direct_bytes > 0 {
-                            badge_pill(ui, &format!("DIRECT {}", format_bytes(app.direct_bytes)));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Left: Top apps now
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_min_width(left_w);
+                    ui.set_max_width(left_w);
+                    glass_card(ui, |ui| {
+                        ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format_bytes(app.total()))
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                RichText::new(tr(
+                                    lang,
+                                    "ТОП ПРИЛОЖЕНИЙ СЕЙЧАС",
+                                    "TOP APPS NOW",
+                                ))
+                                .size(10.5)
+                                .color(th.muted)
+                                .strong(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_pill_btn(
+                                    ui,
+                                    tr(lang, "Весь трафик →", "All traffic →"),
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.tab = Tab::Traffic;
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+
+                        if tel.app_stats.is_empty() {
+                            ui.label(
+                                RichText::new(tr(
+                                    lang,
+                                    "Подключите VPN, чтобы видеть куда уходит трафик по приложениям",
+                                    "Connect VPN to see per-app traffic breakdown",
+                                ))
+                                .size(12.0)
+                                .color(th.muted),
+                            );
+                        } else {
+                            let max_bytes = tel
+                                .app_stats
+                                .iter()
+                                .map(|a| a.total())
+                                .max()
+                                .unwrap_or(1)
+                                .max(1);
+                            for (idx, app) in tel.app_stats.iter().take(4).enumerate() {
+                                if idx > 0 {
+                                    ui.add_space(8.0);
+                                }
+                                let is_proxy = app.proxy_bytes >= app.direct_bytes;
+                                let route_tag = if is_proxy { "PROXY" } else { "DIRECT" };
+                                let bar_col = if is_proxy { th.text } else { th.muted };
+                                let frac =
+                                    (app.total() as f32 / max_bytes as f32).clamp(0.03, 1.0);
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(format!("{:02}", idx + 1))
+                                            .font(FontId::new(11.0, FontFamily::Monospace))
+                                            .color(th.muted),
+                                    );
+                                    let name_w = 110.0_f32;
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(name_w, 18.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            truncated_label_capped(
+                                                ui,
+                                                &app.exe_name,
+                                                RichText::new(&app.exe_name)
+                                                    .font(FontId::new(12.0, FontFamily::Monospace))
+                                                    .color(th.text),
+                                                FontId::new(12.0, FontFamily::Monospace),
+                                                name_w,
+                                                None,
+                                            );
+                                        },
+                                    );
+                                    badge_pill(ui, route_tag);
+                                    let bytes_w = 68.0_f32;
+                                    let bar_w = (ui.available_width() - bytes_w - 8.0).max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(bar_w, 18.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            progress_bar(ui, frac, 4.5, bar_col);
+                                        },
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format_bytes(app.total()))
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(th.text),
+                                        );
+                                    });
+                                });
+                            }
+                        }
+                    });
+                },
+            );
+
+            // Right: Traffic split
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_min_width(right_w);
+                    ui.set_max_width(right_w);
+                    glass_card(ui, |ui| {
+                        let p_bytes = tel.proxy_bytes_total;
+                        let d_bytes = tel.direct_bytes_total;
+                        let sum = p_bytes.saturating_add(d_bytes);
+                        let (p_pct, d_pct) = if sum > 0 {
+                            let pp = ((p_bytes as f64 / sum as f64) * 100.0).round() as u64;
+                            (pp, 100u64.saturating_sub(pp))
+                        } else {
+                            (0, 0)
+                        };
+
+                        ui.label(
+                            RichText::new(tr(
+                                lang,
+                                "РАСПРЕДЕЛЕНИЕ ТРАФИКА",
+                                "TRAFFIC SPLIT",
+                            ))
+                            .size(10.5)
+                            .color(th.muted)
+                            .strong(),
+                        );
+                        ui.add_space(12.0);
+                        render_split_bar(ui, p_bytes, d_bytes);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Proxy {}%", p_pct))
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
                                     .color(th.text),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("Direct {}%", d_pct))
+                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                        .color(th.muted),
+                                );
+                            });
                         });
+                        ui.add_space(18.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(cfg.settings.routing_preset.description_lang(lang))
+                                    .size(11.0)
+                                    .color(th.muted),
+                            )
+                            .wrap(),
+                        );
                     });
-                    ui.add_space(4.0);
-                    let frac = (app.total() as f32 / max_bytes as f32).clamp(0.015, 1.0);
-                    progress_bar(ui, frac, 4.0, th.text);
-                }
-            }
+                },
+            );
         });
     }
 
@@ -2874,10 +3120,43 @@ impl MonovpnApp {
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let th = self.theme.tokens;
+        let lang = self.current_lang();
+
+        // Language section
+        glass_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(lang, "ЯЗЫК ИНТЕРФЕЙСА", "LANGUAGE"))
+                        .size(10.5)
+                        .color(th.muted)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if small_pill_btn(ui, Language::En.label(), lang == Language::En).clicked() {
+                        if let Ok(mut cfg) = self.ctrl.config.lock() {
+                            cfg.settings.language = Language::En;
+                            cfg.save();
+                        }
+                        self.show_toast("Language set to English");
+                    }
+                    if small_pill_btn(ui, Language::Ru.label(), lang == Language::Ru).clicked() {
+                        if let Ok(mut cfg) = self.ctrl.config.lock() {
+                            cfg.settings.language = Language::Ru;
+                            cfg.save();
+                        }
+                        self.show_toast("Язык изменён на Русский");
+                    }
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
         // Windows startup section
         glass_card(ui, |ui| {
             ui.label(
-                RichText::new("АВТОЗАПУСК И WINDOWS")
+                RichText::new(tr(lang, "АВТОЗАПУСК И WINDOWS", "STARTUP & WINDOWS"))
                     .size(10.5)
                     .color(th.muted)
                     .strong(),
@@ -2888,9 +3167,13 @@ impl MonovpnApp {
             if ui
                 .checkbox(
                     &mut auto_on,
-                    RichText::new("Автозапуск с Windows (свёрнутым в трей)")
-                        .size(13.0)
-                        .color(th.text),
+                    RichText::new(tr(
+                        lang,
+                        "Автозапуск с Windows (свёрнутым в трей)",
+                        "Launch with Windows (minimized to tray)",
+                    ))
+                    .size(13.0)
+                    .color(th.text),
                 )
                 .changed()
             {
@@ -2899,9 +3182,9 @@ impl MonovpnApp {
                     Ok(()) => {
                         self.autostart = get_autostart_state();
                         self.show_toast(if auto_on {
-                            "Автозапуск включён"
+                            tr(lang, "Автозапуск включён", "Autostart enabled")
                         } else {
-                            "Автозапуск отключён"
+                            tr(lang, "Автозапуск отключён", "Autostart disabled")
                         });
                     }
                     Err(e) => self.show_toast(e),
@@ -2916,13 +3199,17 @@ impl MonovpnApp {
                     self.elevated,
                     egui::Checkbox::new(
                         &mut elev_on,
-                        RichText::new("Тихий запуск с правами админа (Task Scheduler, без UAC для TUN)")
-                            .size(13.0)
-                            .color(if self.elevated {
-                                th.text
-                            } else {
-                                th.muted
-                            }),
+                        RichText::new(tr(
+                            lang,
+                            "Тихий запуск с правами админа (Task Scheduler, без UAC для TUN)",
+                            "Silent elevated launch (Task Scheduler, no UAC prompt for TUN)",
+                        ))
+                        .size(13.0)
+                        .color(if self.elevated {
+                            th.text
+                        } else {
+                            th.muted
+                        }),
                     ),
                 );
                 if chk.changed() {
@@ -2930,16 +3217,22 @@ impl MonovpnApp {
                         Ok(()) => {
                             self.autostart = get_autostart_state();
                             self.show_toast(if elev_on {
-                                "Задача в Планировщике создана"
+                                tr(lang, "Задача в Планировщике создана", "Task Scheduler task created")
                             } else {
-                                "Переключено на обычный автозапуск"
+                                tr(lang, "Переключено на обычный автозапуск", "Switched to standard autostart")
                             });
                         }
                         Err(e) => self.show_toast(e),
                     }
                 }
                 if !self.elevated {
-                    if small_pill_btn(ui, "Нужны права админа", false).clicked() {
+                    if small_pill_btn(
+                        ui,
+                        tr(lang, "Нужны права админа", "Admin required"),
+                        false,
+                    )
+                    .clicked()
+                    {
                         self.relaunch_elevated(ctx);
                     }
                 }
@@ -2951,9 +3244,13 @@ impl MonovpnApp {
                 if ui
                     .checkbox(
                         &mut cfg.settings.auto_connect,
-                        RichText::new("Автоподключение к последнему серверу при запуске")
-                            .size(13.0)
-                            .color(th.text),
+                        RichText::new(tr(
+                            lang,
+                            "Автоподключение к последнему серверу при запуске",
+                            "Auto-connect to last server on launch",
+                        ))
+                        .size(13.0)
+                        .color(th.text),
                     )
                     .changed()
                 {
@@ -2963,9 +3260,13 @@ impl MonovpnApp {
                 if ui
                     .checkbox(
                         &mut cfg.settings.hotkey_enabled,
-                        RichText::new("Глобальный хоткей Ctrl+Alt+V (вкл/выкл VPN)")
-                            .size(13.0)
-                            .color(th.text),
+                        RichText::new(tr(
+                            lang,
+                            "Глобальный хоткей Ctrl+Alt+V (вкл/выкл VPN)",
+                            "Global hotkey Ctrl+Alt+V (toggle VPN)",
+                        ))
+                        .size(13.0)
+                        .color(th.text),
                     )
                     .changed()
                 {
@@ -2979,9 +3280,17 @@ impl MonovpnApp {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 let btn_txt = if self.elevated {
-                    "Настроить для повседневного использования"
+                    tr(
+                        lang,
+                        "Настроить для повседневного использования",
+                        "Configure for daily use",
+                    )
                 } else {
-                    "Запустить от админа для тихого автозапуска"
+                    tr(
+                        lang,
+                        "Запустить от админа для тихого автозапуска",
+                        "Relaunch as admin for silent autostart",
+                    )
                 };
                 if small_pill_btn(ui, btn_txt, true).clicked() {
                     if self.elevated {
@@ -2996,9 +3305,11 @@ impl MonovpnApp {
                                     notify_hotkey_listener(false);
                                     cfg.save();
                                 }
-                                self.show_toast(
+                                self.show_toast(tr(
+                                    lang,
                                     "Готово: тихий автозапуск без UAC + TUN + автоподключение включены",
-                                );
+                                    "Done: silent autostart + TUN + auto-connect enabled",
+                                ));
                             }
                             Err(e) => self.show_toast(e),
                         }
@@ -3014,10 +3325,14 @@ impl MonovpnApp {
         // Network & Core section
         glass_card(ui, |ui| {
             ui.label(
-                RichText::new("СЕТЬ И ЯДРО SING-BOX")
-                    .size(10.5)
-                    .color(th.muted)
-                    .strong(),
+                RichText::new(tr(
+                    lang,
+                    "СЕТЬ И ЯДРО SING-BOX",
+                    "NETWORK & SING-BOX CORE",
+                ))
+                .size(10.5)
+                .color(th.muted)
+                .strong(),
             );
             ui.add_space(10.0);
 
@@ -3056,13 +3371,19 @@ impl MonovpnApp {
                 if ui
                     .checkbox(
                         &mut cfg.settings.strict_route,
-                        RichText::new("Строгий TUN-маршрут (защита от утечки DNS Windows SMHNR)")
-                            .size(12.5)
-                            .color(th.text),
+                        RichText::new(tr(
+                            lang,
+                            "Строгий TUN-маршрут (защита от утечки DNS Windows SMHNR)",
+                            "Strict TUN route (prevent Windows SMHNR DNS leaks)",
+                        ))
+                        .size(12.5)
+                        .color(th.text),
                     )
-                    .on_hover_text(
+                    .on_hover_text(tr(
+                        lang,
                         "Блокирует утечку UDP/53 на физические адаптеры. Отключите при конфликте с VirtualBox или локальными службами.",
-                    )
+                        "Blocks UDP/53 leaks on physical adapters. Disable if it conflicts with VirtualBox or local services.",
+                    ))
                     .changed()
                 {
                     cfg.save();
@@ -3072,9 +3393,13 @@ impl MonovpnApp {
                 if ui
                     .checkbox(
                         &mut cfg.settings.debug_log,
-                        RichText::new("Подробные debug-логи ядра sing-box (для диагностики роутинга)")
-                            .size(12.5)
-                            .color(th.text),
+                        RichText::new(tr(
+                            lang,
+                            "Подробные debug-логи ядра sing-box (для диагностики роутинга)",
+                            "Verbose sing-box debug logs (for routing diagnostics)",
+                        ))
+                        .size(12.5)
+                        .color(th.text),
                     )
                     .changed()
                 {
@@ -3103,7 +3428,7 @@ impl MonovpnApp {
 
             let busy_dl = self.ctrl.busy_core_download.load(Ordering::Relaxed);
             ui.horizontal_wrapped(|ui| {
-                if mono_button(ui, "Сохранить сеть").clicked() {
+                if mono_button(ui, tr(lang, "Сохранить сеть", "Save network")).clicked() {
                     let mixed_port = self
                         .mixed_port_buf
                         .trim()
@@ -3166,9 +3491,9 @@ impl MonovpnApp {
                 }
 
                 let dl_lbl = if busy_dl {
-                    "Загрузка ядра..."
+                    tr(lang, "Загрузка ядра...", "Downloading core...")
                 } else {
-                    "Скачать / обновить sing-box"
+                    tr(lang, "Скачать / обновить sing-box", "Download / update sing-box")
                 };
                 if mono_button(ui, dl_lbl).clicked() && !busy_dl {
                     self.ctrl.send(ControllerCmd::DownloadCore);
@@ -3176,9 +3501,9 @@ impl MonovpnApp {
 
                 let busy_chk = self.ctrl.busy_config_check.load(Ordering::Relaxed);
                 let chk_lbl = if busy_chk {
-                    "Проверка..."
+                    tr(lang, "Проверка...", "Checking...")
                 } else {
-                    "Проверить конфиг"
+                    tr(lang, "Проверить конфиг", "Check config")
                 };
                 if mono_button(ui, chk_lbl).clicked() && !busy_chk {
                     self.ctrl.send(ControllerCmd::CheckConfig);
@@ -3212,14 +3537,18 @@ impl MonovpnApp {
         // Utilities & HWID
         glass_card(ui, |ui| {
             ui.label(
-                RichText::new("УТИЛИТЫ И УСТРОЙСТВО")
-                    .size(10.5)
-                    .color(th.muted)
-                    .strong(),
+                RichText::new(tr(
+                    lang,
+                    "УТИЛИТЫ И УСТРОЙСТВО",
+                    "UTILITIES & DEVICE",
+                ))
+                .size(10.5)
+                .color(th.muted)
+                .strong(),
             );
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                if mono_button(ui, "Открыть папку данных").clicked() {
+                if mono_button(ui, tr(lang, "Открыть папку данных", "Open data folder")).clicked() {
                     let dir = AppConfig::data_dir();
                     let _ = std::fs::create_dir_all(&dir);
                     if let Err(e) = new_hidden_command("explorer").arg(dir).spawn() {
@@ -3229,13 +3558,28 @@ impl MonovpnApp {
                         ));
                     }
                 }
-                if mono_button(ui, "Сбросить системный прокси").clicked() {
+                if mono_button(
+                    ui,
+                    tr(lang, "Сбросить системный прокси", "Reset system proxy"),
+                )
+                .clicked()
+                {
                     match set_system_proxy(false, "") {
-                        Ok(()) => self.show_toast("Системный прокси отключён"),
+                        Ok(()) => self.show_toast(tr(
+                            lang,
+                            "Системный прокси отключён",
+                            "System proxy disabled",
+                        )),
                         Err(e) => self.show_toast(e),
                     }
                 }
-                if !self.elevated && mono_button(ui, "Перезапустить от админа").clicked() {
+                if !self.elevated
+                    && mono_button(
+                        ui,
+                        tr(lang, "Перезапустить от админа", "Relaunch as admin"),
+                    )
+                    .clicked()
+                {
                     self.relaunch_elevated(ctx);
                 }
             });
@@ -3286,7 +3630,7 @@ impl MonovpnApp {
         // Updates
         glass_card(ui, |ui| {
             ui.label(
-                RichText::new("ОБНОВЛЕНИЯ")
+                RichText::new(tr(lang, "ОБНОВЛЕНИЯ", "UPDATES"))
                     .size(10.5)
                     .color(th.muted)
                     .strong(),
@@ -3301,7 +3645,14 @@ impl MonovpnApp {
                 .unwrap_or(true);
 
             if ui
-                .checkbox(&mut check_updates, "Проверять обновления на GitHub в фоне")
+                .checkbox(
+                    &mut check_updates,
+                    tr(
+                        lang,
+                        "Проверять обновления на GitHub в фоне",
+                        "Check for updates on GitHub in background",
+                    ),
+                )
                 .changed()
             {
                 if let Ok(mut c) = self.ctrl.config.lock() {

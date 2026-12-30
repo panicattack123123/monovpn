@@ -8,6 +8,27 @@ use std::time::Instant;
 static UID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Language {
+    Ru,
+    En,
+}
+
+impl Default for Language {
+    fn default() -> Self {
+        Self::Ru
+    }
+}
+
+impl Language {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Language::Ru => "Русский",
+            Language::En => "English",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VpnMode {
     Tun,
     SystemProxy,
@@ -21,9 +42,14 @@ impl Default for VpnMode {
 
 impl VpnMode {
     pub fn label(&self) -> &'static str {
-        match self {
-            VpnMode::Tun => "TUN",
-            VpnMode::SystemProxy => "Системный прокси",
+        self.label_lang(Language::Ru)
+    }
+
+    pub fn label_lang(&self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (VpnMode::Tun, _) => "TUN",
+            (VpnMode::SystemProxy, Language::Ru) => "Системный прокси",
+            (VpnMode::SystemProxy, Language::En) => "System Proxy",
         }
     }
 
@@ -50,21 +76,43 @@ impl Default for RoutingPreset {
 
 impl RoutingPreset {
     pub fn label(&self) -> &'static str {
-        match self {
-            RoutingPreset::Global => "Весь трафик в VPN",
-            RoutingPreset::BypassRuAndLan => "РФ и локалка напрямую",
-            RoutingPreset::CustomOnly => "Только свои правила",
+        self.label_lang(Language::Ru)
+    }
+
+    pub fn label_lang(&self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (RoutingPreset::Global, Language::Ru) => "Весь трафик в VPN",
+            (RoutingPreset::Global, Language::En) => "Global (All via VPN)",
+            (RoutingPreset::BypassRuAndLan, Language::Ru) => "РФ и локалка напрямую",
+            (RoutingPreset::BypassRuAndLan, Language::En) => "Smart Split Routing",
+            (RoutingPreset::CustomOnly, Language::Ru) => "Только свои правила",
+            (RoutingPreset::CustomOnly, Language::En) => "Custom Rules Only",
         }
     }
 
     pub fn description(&self) -> &'static str {
-        match self {
-            RoutingPreset::Global => "Все соединения, кроме локальных сетей, идут через VPN",
-            RoutingPreset::BypassRuAndLan => {
+        self.description_lang(Language::Ru)
+    }
+
+    pub fn description_lang(&self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (RoutingPreset::Global, Language::Ru) => {
+                "Все соединения, кроме локальных сетей, идут через VPN"
+            }
+            (RoutingPreset::Global, Language::En) => {
+                "All connections except LAN go through VPN"
+            }
+            (RoutingPreset::BypassRuAndLan, Language::Ru) => {
                 "Российские домены (.ru, .рф, банки, сервисы) и локальные IP идут напрямую"
             }
-            RoutingPreset::CustomOnly => {
+            (RoutingPreset::BypassRuAndLan, Language::En) => {
+                "Bypass LAN, Russian domains & local apps enabled"
+            }
+            (RoutingPreset::CustomOnly, Language::Ru) => {
                 "Трафик идёт напрямую, в VPN уходит только то, что указано в правилах"
+            }
+            (RoutingPreset::CustomOnly, Language::En) => {
+                "Traffic goes direct; only matching rules go through VPN"
             }
         }
     }
@@ -184,6 +232,8 @@ pub struct AppSettings {
     pub strict_route: bool,
     #[serde(default)]
     pub debug_log: bool,
+    #[serde(default)]
+    pub language: Language,
 }
 
 impl Default for AppSettings {
@@ -200,6 +250,7 @@ impl Default for AppSettings {
             hotkey_enabled: true,
             strict_route: true,
             debug_log: false,
+            language: Language::Ru,
         }
     }
 }
