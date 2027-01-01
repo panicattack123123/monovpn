@@ -18,7 +18,7 @@ pub use mono_core::win::{
 
 static HOTKEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
-static SYSTEM_PROXY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SYSTEM_PROXY_LOCK: Mutex<()> = Mutex::new(());
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 static POWER_RESUME_SEQ: AtomicU64 = AtomicU64::new(0);
 static NETWORK_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -36,8 +36,12 @@ pub fn should_hide_tray() -> bool {
 }
 
 pub fn emergency_reset_system_proxy() {
-    if SYSTEM_PROXY_ACTIVE.swap(false, Ordering::SeqCst) {
-        let _ = set_system_proxy(false, "");
+    // Panic/shutdown hooks must not deadlock if interrupted inside a registry
+    // transaction. The on-disk lease permits recovery on the next launch.
+    if let Ok(_guard) = SYSTEM_PROXY_LOCK.try_lock() {
+        if let Err(e) = recover_proxy_lease() {
+            append_app_log(&format!("Failed to restore system proxy: {}", e));
+        }
     }
 }
 
@@ -871,165 +875,283 @@ pub fn relaunch_as_admin_with_args(args: &str) -> Result<(), String> {
 
 const INET_SETTINGS_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
-pub fn get_system_proxy_state() -> Option<(bool, String)> {
-    unsafe {
-        let key_w = to_wide(INET_SETTINGS_KEY);
-        let mut hkey = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
-            return None;
-        }
+// These are the only Internet Settings values this application owns.
+const PROXY_FIELDS: [&str; 3] = ["ProxyServer", "ProxyOverride", "ProxyEnable"];
 
-        let val_enable_w = to_wide("ProxyEnable");
-        let mut enable_val: u32 = 0;
-        let mut dword_size: u32 = std::mem::size_of::<u32>() as u32;
-        let enabled = RegQueryValueExW(
-            hkey,
-            val_enable_w.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut enable_val as *mut u32 as *mut u8,
-            &mut dword_size,
-        ) == 0
-            && enable_val != 0;
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ProxyValue {
+    kind: u32,
+    bytes: Vec<u8>,
+}
+type ProxySnapshot = [Option<ProxyValue>; 3];
 
-        let val_srv_w = to_wide("ProxyServer");
-        let mut size: u32 = 0;
-        let mut server = String::new();
-        if RegQueryValueExW(
-            hkey,
-            val_srv_w.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        ) == 0
-            && size > 0
-        {
-            let mut buf = vec![0u16; (size as usize / 2) + 1];
-            if RegQueryValueExW(
-                hkey,
-                val_srv_w.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                buf.as_mut_ptr() as *mut u8,
-                &mut size,
-            ) == 0
-            {
-                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                server = String::from_utf16_lossy(&buf[..end]);
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ProxyLease {
+    previous: ProxySnapshot,
+    installed: ProxySnapshot,
+    claimed: [bool; 3],
+}
+
+trait ProxyStore {
+    fn read(&mut self, field: usize) -> Result<Option<ProxyValue>, String>;
+    fn write(&mut self, field: usize, value: Option<&ProxyValue>) -> Result<(), String>;
+}
+
+impl ProxyLease {
+    fn capture(store: &mut impl ProxyStore, installed: ProxySnapshot) -> Result<Self, String> {
+        let previous = [store.read(0)?, store.read(1)?, store.read(2)?];
+        Ok(Self { previous, installed, claimed: [false; 3] })
+    }
+
+    fn install(&mut self, store: &mut impl ProxyStore, mut record: impl FnMut(&Self) -> Result<(), String>) -> Result<(), String> {
+        for i in 0..PROXY_FIELDS.len() {
+            // If another program modified this field since capture, do not
+            // claim it or overwrite it.
+            if store.read(i)? != self.previous[i] {
+                return Err(format!("{} changed during proxy activation", PROXY_FIELDS[i]));
+            }
+            if self.previous[i] != self.installed[i] {
+                // Journal intent before the write, so even a crash between
+                // the registry write and the next step can be recovered.
+                self.claimed[i] = true;
+                if let Err(e) = record(self) {
+                    self.claimed[i] = false;
+                    return Err(e);
+                }
+                store.write(i, self.installed[i].as_ref())?;
             }
         }
+        Ok(())
+    }
 
-        RegCloseKey(hkey);
-        Some((enabled, server))
+    /// Restore only values still matching what MonoVPN installed. A missing
+    /// value is distinct from an empty string, and raw registry type/bytes
+    /// are preserved. Failed writes leave the lease available for retry.
+    fn restore(&self, store: &mut impl ProxyStore) -> Result<(), String> {
+        let mut errors = Vec::new();
+        // ProxyServer is coupled to ProxyEnable; an outside edit to the
+        // server address represents a new owner of the switch as well.
+        let server_owned = match store.read(0) {
+            Ok(current) => current == self.installed[0] || current == self.previous[0],
+            Err(e) => { errors.push(e); false }
+        };
+        for i in (0..PROXY_FIELDS.len()).rev() {
+            if !self.claimed[i] || self.previous[i] == self.installed[i] || (i == 2 && !server_owned) {
+                continue;
+            }
+            match store.read(i) {
+                Ok(current) if current == self.installed[i] => {
+                    if let Err(e) = store.write(i, self.previous[i].as_ref()) { errors.push(e); }
+                }
+                Ok(_) => {}, // already restored, or changed by the user
+                Err(e) => errors.push(e),
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 }
 
-pub fn clear_stale_local_system_proxy(mixed_port: u16) {
-    if let Some((enabled, server)) = get_system_proxy_state() {
-        let trimmed = server.trim();
-        let expected = format!("127.0.0.1:{}", mixed_port);
-        if enabled && trimmed == expected {
-            append_app_log(&format!(
-                "Clearing stale local system proxy ({}) left from previous session",
-                trimmed
-            ));
-            if let Err(e) = set_system_proxy(false, "") {
-                append_app_log(&format!("Failed to clear stale system proxy: {}", e));
-            }
+struct RegistryProxyStore(windows_sys::Win32::System::Registry::HKEY);
+impl RegistryProxyStore {
+    fn open() -> Result<Self, String> {
+        let mut key = std::ptr::null_mut();
+        let name = to_wide(INET_SETTINGS_KEY);
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, KEY_READ | KEY_WRITE, &mut key) };
+        if rc != 0 { Err(format!("RegOpenKeyExW: {}", rc)) } else { Ok(Self(key)) }
+    }
+}
+impl Drop for RegistryProxyStore {
+    fn drop(&mut self) { unsafe { RegCloseKey(self.0); } }
+}
+impl ProxyStore for RegistryProxyStore {
+    fn read(&mut self, field: usize) -> Result<Option<ProxyValue>, String> {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA};
+        let name = to_wide(PROXY_FIELDS[field]);
+        for _ in 0..3 {
+            let mut size = 0u32;
+            let mut kind = 0u32;
+            let rc = unsafe { RegQueryValueExW(self.0, name.as_ptr(), std::ptr::null_mut(), &mut kind, std::ptr::null_mut(), &mut size) };
+            if rc == ERROR_FILE_NOT_FOUND { return Ok(None); }
+            if rc != 0 { return Err(format!("Read {}: {}", PROXY_FIELDS[field], rc)); }
+            let mut bytes = vec![0u8; size as usize];
+            let rc = unsafe { RegQueryValueExW(self.0, name.as_ptr(), std::ptr::null_mut(), &mut kind, bytes.as_mut_ptr(), &mut size) };
+            if rc == ERROR_FILE_NOT_FOUND { return Ok(None); }
+            if rc == ERROR_MORE_DATA { continue; }
+            if rc != 0 { return Err(format!("Read {}: {}", PROXY_FIELDS[field], rc)); }
+            bytes.truncate(size as usize);
+            return Ok(Some(ProxyValue { kind, bytes }));
         }
+        Err(format!("{} changed while reading", PROXY_FIELDS[field]))
+    }
+    fn write(&mut self, field: usize, value: Option<&ProxyValue>) -> Result<(), String> {
+        let name = to_wide(PROXY_FIELDS[field]);
+        let rc = match value {
+            Some(v) => unsafe { RegSetValueExW(self.0, name.as_ptr(), 0, v.kind, v.bytes.as_ptr(), v.bytes.len() as u32) },
+            None => unsafe { RegDeleteValueW(self.0, name.as_ptr()) },
+        };
+        if rc == 0 || (value.is_none() && rc == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND) {
+            Ok(())
+        } else {
+            Err(format!("Write {}: {}", PROXY_FIELDS[field], rc))
+        }
+    }
+}
+
+fn proxy_lease_path() -> PathBuf {
+    crate::model::AppConfig::data_dir().join("system_proxy_lease.json")
+}
+fn proxy_string(value: &str) -> ProxyValue {
+    ProxyValue { kind: REG_SZ, bytes: to_wide(value).into_iter().flat_map(u16::to_le_bytes).collect() }
+}
+fn installed_proxy(server: &str) -> ProxySnapshot {
+    [
+        Some(proxy_string(server)),
+        Some(proxy_string("localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>")),
+        Some(ProxyValue { kind: REG_DWORD, bytes: 1u32.to_le_bytes().to_vec() }),
+    ]
+}
+fn notify_proxy_changed() {
+    unsafe {
+        InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, std::ptr::null_mut(), 0);
+        InternetSetOptionW(std::ptr::null_mut(), INTERNET_OPTION_REFRESH, std::ptr::null_mut(), 0);
+    }
+}
+
+fn recover_proxy_lease() -> Result<(), String> {
+    let path = proxy_lease_path();
+    let raw = match std::fs::read(&path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Read proxy recovery record: {}", e)),
+    };
+    let lease: ProxyLease = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid proxy recovery record (left untouched): {}", e))?;
+    let mut store = RegistryProxyStore::open()?;
+    let result = lease.restore(&mut store);
+    notify_proxy_changed();
+    result?;
+    std::fs::remove_file(path).map_err(|e| format!("Remove proxy recovery record: {}", e))
+}
+
+pub fn clear_stale_local_system_proxy(_mixed_port: u16) {
+    // A localhost address alone is not proof of ownership. Old releases
+    // without a recovery record cannot safely be recovered automatically.
+    if let Err(e) = set_system_proxy(false, "") {
+        append_app_log(&format!("Failed to recover previous proxy settings: {}", e));
     }
 }
 
 pub fn set_system_proxy(enable: bool, server_addr: &str) -> Result<(), String> {
-    let prev_local_srv = if !enable {
-        get_system_proxy_state()
-            .map(|(_, s)| s.trim().starts_with("127.0.0.1:"))
-            .unwrap_or(false)
-    } else {
-        false
+    let _guard = SYSTEM_PROXY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    recover_proxy_lease()?;
+    if !enable { return Ok(()); }
+
+    let mut store = RegistryProxyStore::open()?;
+    let mut lease = ProxyLease::capture(&mut store, installed_proxy(server_addr))?;
+    // Record the exact previous state *before* any registry mutation.
+    let path = proxy_lease_path();
+    let record = |lease: &ProxyLease| {
+        let bytes = serde_json::to_vec(lease).map_err(|e| e.to_string())?;
+        mono_core::win::atomic_write(&path, &bytes).map_err(|e| format!("Save proxy recovery record: {}", e))
     };
+    record(&lease)?;
 
-    unsafe {
-        let key_w = to_wide(INET_SETTINGS_KEY);
-        let mut hkey = std::ptr::null_mut();
-        let open_res = RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_WRITE, &mut hkey);
-        if open_res != 0 {
-            return Err(format!("RegOpenKeyExW failed: {}", open_res));
+    let result = lease.install(&mut store, record);
+    notify_proxy_changed();
+    if let Err(error) = result {
+        // Restore only values that were actually changed to ours. Keep the
+        // recovery record if rollback cannot complete now.
+        let rollback = lease.restore(&mut store);
+        notify_proxy_changed();
+        match rollback {
+            Ok(()) => {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    return Err(format!("{}; recovery record retained: {}", error, e));
+                }
+                return Err(error);
+            }
+            Err(e) => return Err(format!("{}; rollback incomplete: {}", error, e)),
         }
+    }
+    Ok(())
+}
 
-        let val_enable_w = to_wide("ProxyEnable");
-        let enable_val: u32 = if enable { 1 } else { 0 };
-        let r1 = RegSetValueExW(
-            hkey,
-            val_enable_w.as_ptr(),
-            0,
-            REG_DWORD,
-            &enable_val as *const u32 as *const u8,
-            std::mem::size_of::<u32>() as u32,
-        );
-
-        let mut r2 = 0;
-        let mut r3 = 0;
-        if enable {
-            let val_srv_w = to_wide("ProxyServer");
-            let srv_w = to_wide(server_addr);
-            r2 = RegSetValueExW(
-                hkey,
-                val_srv_w.as_ptr(),
-                0,
-                REG_SZ,
-                srv_w.as_ptr() as *const u8,
-                (srv_w.len() * 2) as u32,
-            );
-
-            let val_ovr_w = to_wide("ProxyOverride");
-            let ovr_w = to_wide(
-                "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>",
-            );
-            r3 = RegSetValueExW(
-                hkey,
-                val_ovr_w.as_ptr(),
-                0,
-                REG_SZ,
-                ovr_w.as_ptr() as *const u8,
-                (ovr_w.len() * 2) as u32,
-            );
-        } else if prev_local_srv {
-            // Clear leftover 127.0.0.1:<port> ProxyServer so apps ignoring ProxyEnable don't stick
-            let val_srv_w = to_wide("ProxyServer");
-            let empty_w = to_wide("");
-            let _ = RegSetValueExW(
-                hkey,
-                val_srv_w.as_ptr(),
-                0,
-                REG_SZ,
-                empty_w.as_ptr() as *const u8,
-                (empty_w.len() * 2) as u32,
-            );
-        }
-
-        RegCloseKey(hkey);
-
-        InternetSetOptionW(
-            std::ptr::null_mut(),
-            INTERNET_OPTION_SETTINGS_CHANGED,
-            std::ptr::null_mut(),
-            0,
-        );
-        InternetSetOptionW(
-            std::ptr::null_mut(),
-            INTERNET_OPTION_REFRESH,
-            std::ptr::null_mut(),
-            0,
-        );
-
-        if r1 == 0 && r2 == 0 && r3 == 0 {
-            SYSTEM_PROXY_ACTIVE.store(enable, Ordering::SeqCst);
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    struct FakeStore {
+        values: ProxySnapshot,
+        fail_field: Option<usize>,
+    }
+    impl ProxyStore for FakeStore {
+        fn read(&mut self, i: usize) -> Result<Option<ProxyValue>, String> { Ok(self.values[i].clone()) }
+        fn write(&mut self, i: usize, value: Option<&ProxyValue>) -> Result<(), String> {
+            if self.fail_field == Some(i) { self.fail_field = None; return Err("injected registry failure".into()); }
+            self.values[i] = value.cloned();
             Ok(())
-        } else {
-            Err(format!("Не удалось обновить системный прокси: {}, {}, {}", r1, r2, r3))
         }
+    }
+    fn previous() -> ProxySnapshot {
+        [Some(proxy_string("previous.invalid:8080")), None,
+         Some(ProxyValue { kind: REG_DWORD, bytes: 0u32.to_le_bytes().to_vec() })]
+    }
+    #[test]
+    fn proxy_lease_roundtrips_exact_values_and_missing_override() {
+        let mut store = FakeStore { values: previous(), fail_field: None };
+        let target = installed_proxy("127.0.0.1:1234");
+        let lease = ProxyLease::capture(&mut store, target.clone()).unwrap();
+        let mut decoded: ProxyLease = serde_json::from_slice(&serde_json::to_vec(&lease).unwrap()).unwrap();
+        decoded.install(&mut store, |_| Ok(())).unwrap();
+        assert_eq!(store.values, target);
+        decoded.restore(&mut store).unwrap();
+        assert_eq!(store.values, previous());
+        decoded.restore(&mut store).unwrap();
+        assert_eq!(store.values, previous());
+    }
+    #[test]
+    fn proxy_lease_partial_failure_can_roll_back() {
+        let mut store = FakeStore { values: previous(), fail_field: Some(1) };
+        let mut lease = ProxyLease::capture(&mut store, installed_proxy("127.0.0.1:1234")).unwrap();
+        assert!(lease.install(&mut store, |_| Ok(())).is_err());
+        assert_ne!(store.values, previous());
+        lease.restore(&mut store).unwrap();
+        assert_eq!(store.values, previous());
+    }
+
+    #[test]
+    fn proxy_lease_does_not_claim_existing_same_proxy_or_unwritten_fields() {
+        let target = installed_proxy("127.0.0.1:1234");
+        let mut store = FakeStore { values: target.clone(), fail_field: None };
+        let mut lease = ProxyLease::capture(&mut store, target.clone()).unwrap();
+        lease.install(&mut store, |_| Ok(())).unwrap();
+        assert_eq!(lease.claimed, [false; 3]);
+        lease.restore(&mut store).unwrap();
+        assert_eq!(store.values, target);
+
+        let mut store = FakeStore { values: previous(), fail_field: None };
+        let mut lease = ProxyLease::capture(&mut store, target.clone()).unwrap();
+        // Somebody changes a field before our transaction starts. Leave it
+        // untouched even if that value happens to be the desired proxy value.
+        store.values[0] = target[0].clone();
+        assert!(lease.install(&mut store, |_| Ok(())).is_err());
+        lease.restore(&mut store).unwrap();
+        assert_eq!(store.values[0], target[0]);
+        assert_eq!(store.values[1], previous()[1]);
+        assert_eq!(store.values[2], previous()[2]);
+    }
+
+    #[test]
+    fn proxy_lease_does_not_overwrite_manual_changes() {
+        let mut store = FakeStore { values: previous(), fail_field: None };
+        let mut lease = ProxyLease::capture(&mut store, installed_proxy("127.0.0.1:1234")).unwrap();
+        lease.install(&mut store, |_| Ok(())).unwrap();
+        let manual = Some(proxy_string("new.invalid:8080"));
+        store.values[0] = manual.clone();
+        let enable = store.values[2].clone();
+        lease.restore(&mut store).unwrap();
+        assert_eq!(store.values[0], manual);
+        assert_eq!(store.values[2], enable);
+        assert_eq!(store.values[1], None);
     }
 }
 

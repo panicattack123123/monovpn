@@ -74,8 +74,8 @@ fn main() -> eframe::Result<()> {
         };
     }
 
-    // Ensure no orphaned sing-box.exe from a previous crash survives, then clear any stale
-    // local system proxy pointing at our own mixed_port (regardless of configured VpnMode).
+    // Recover only the system proxy settings recorded by a previous MonoVPN
+    // activation, regardless of the currently configured mode.
     let runtime_path = AppConfig::runtime_config_file();
     kill_stale_singbox(singbox::find_singbox_exe().as_deref(), &runtime_path);
     clear_stale_local_system_proxy(cfg.settings.mixed_port);
